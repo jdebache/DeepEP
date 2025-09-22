@@ -87,11 +87,13 @@ init_jit()
 # Import APIs after initialization
 from .buffers.legacy import Buffer
 from .buffers.elastic import ElasticBuffer, EPHandle
+from .hybrid_ep_buffer import HybridEpBuffer
 # noinspection PyUnresolvedReferences
 from .utils.event import EventOverlap, EventHandle
 from .utils.envs import get_physical_domain_size, get_logical_domain_size
 
 # noinspection PyUnresolvedReferences
 from deep_ep._C import Config, topk_idx_t
+from hybrid_ep_cpp import HybridEpConfigInstance
 
 __version__ = '2.1.0'
