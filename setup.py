@@ -154,7 +154,8 @@ if __name__ == '__main__':
     # like ``libnvshmem_host.so.3`` when NVSHMEM came from a pip wheel) so
     # that ``-l:NAME`` can resolve. The static device library always ships
     # under its canonical name, so it stays hard-coded.
-    sources.extend(['csrc/kernels/legacy/internode.cu', 'csrc/kernels/legacy/internode_ll.cu', 'csrc/kernels/backend/nvshmem.cu'])
+    sources.extend(['csrc/kernels/legacy/internode.cu', 'csrc/kernels/legacy/internode_ll.cu',
+                    'csrc/kernels/legacy/pcie.cu', 'csrc/kernels/backend/nvshmem.cu'])
     include_dirs.extend([f'{nvshmem_root_dir}/include'])
     library_dirs.extend([f'{nvshmem_root_dir}/lib'])
     nvcc_dlink.extend(['-dlink', f'-L{nvshmem_root_dir}/lib', '-lnvshmem_device'])

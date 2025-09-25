@@ -27,6 +27,9 @@ private:
     int low_latency_buffer_idx = 0;
     bool low_latency_mode = false;
 
+    // Use a one-dimensional NVSHMEM world for normal mode when NVLink is unavailable.
+    bool disable_nvlink_for_normal_mode = false;
+
     // NVLink Buffer
     int64_t num_nvl_bytes;
     void* buffer_ptrs[LEGACY_NUM_MAX_NVL_PEERS] = {nullptr};
@@ -86,6 +89,7 @@ public:
            int64_t num_nvl_bytes,
            int64_t num_rdma_bytes,
            bool low_latency_mode,
+           bool disable_nvlink_for_normal_mode,
            bool explicitly_destroy,
            bool enable_shrink,
            bool use_fabric) : rank(rank),
@@ -94,6 +98,7 @@ public:
       num_rdma_bytes(num_rdma_bytes),
       enable_shrink(enable_shrink),
       low_latency_mode(low_latency_mode),
+      disable_nvlink_for_normal_mode(disable_nvlink_for_normal_mode),
       explicitly_destroy(explicitly_destroy),
       comm_stream(at::cuda::getStreamFromPool(true)),
       shared_memory_allocator(use_fabric) {
@@ -107,13 +112,17 @@ public:
         EP_HOST_ASSERT(num_nvl_bytes % LEGACY_NUM_BUFFER_ALIGNMENT_BYTES == 0 and
                        (num_nvl_bytes <= std::numeric_limits<int>::max() or num_rdma_bytes == 0));
         EP_HOST_ASSERT(num_rdma_bytes % LEGACY_NUM_BUFFER_ALIGNMENT_BYTES == 0 and
-                       (low_latency_mode or num_rdma_bytes <= std::numeric_limits<int>::max()));
+                       (low_latency_mode or disable_nvlink_for_normal_mode or
+                        num_rdma_bytes <= std::numeric_limits<int>::max()));
         EP_HOST_ASSERT(num_nvl_bytes / sizeof(int4) < std::numeric_limits<int>::max());
         EP_HOST_ASSERT(num_rdma_bytes / sizeof(int4) < std::numeric_limits<int>::max());
-        EP_HOST_ASSERT(0 <= rank and rank < num_ranks and (num_ranks <= LEGACY_NUM_MAX_NVL_PEERS * LEGACY_NUM_MAX_RDMA_PEERS or low_latency_mode));
+        EP_HOST_ASSERT(0 <= rank and rank < num_ranks and
+                       (num_ranks <= LEGACY_NUM_MAX_NVL_PEERS * LEGACY_NUM_MAX_RDMA_PEERS or
+                        low_latency_mode or disable_nvlink_for_normal_mode));
         EP_HOST_ASSERT(num_ranks < LEGACY_NUM_MAX_NVL_PEERS or num_ranks % LEGACY_NUM_MAX_NVL_PEERS == 0);
         if (num_rdma_bytes > 0)
-            EP_HOST_ASSERT(num_ranks > LEGACY_NUM_MAX_NVL_PEERS or low_latency_mode);
+            EP_HOST_ASSERT(num_ranks > LEGACY_NUM_MAX_NVL_PEERS or low_latency_mode or
+                           disable_nvlink_for_normal_mode);
 
         // Get ranks
         CUDA_RUNTIME_CHECK(cudaGetDevice(&device_id));
@@ -259,10 +268,12 @@ public:
             std::vector<uint8_t> root_unique_id(root_unique_id_opt->size());
             auto root_unique_id_str = root_unique_id_opt->cast<std::string>();
             std::memcpy(root_unique_id.data(), root_unique_id_str.c_str(), root_unique_id_opt->size());
-            auto nvshmem_rank = low_latency_mode ? rank : rdma_rank;
-            auto num_nvshmem_ranks = low_latency_mode ? num_ranks : num_rdma_ranks;
+            auto nvshmem_rank = (low_latency_mode or disable_nvlink_for_normal_mode) ? rank : rdma_rank;
+            auto num_nvshmem_ranks = (low_latency_mode or disable_nvlink_for_normal_mode) ? num_ranks : num_rdma_ranks;
             EP_HOST_ASSERT(nvshmem_rank == nvshmem::init(root_unique_id, nvshmem_rank, num_nvshmem_ranks,
-                                                         low_latency_mode ? LEGACY_NUM_MAX_NVL_PEERS : 0));
+                                                         (low_latency_mode or disable_nvlink_for_normal_mode)
+                                                             ? LEGACY_NUM_MAX_NVL_PEERS
+                                                             : 0));
 
             // Allocate
             rdma_buffer_ptr = nvshmem::alloc(num_rdma_bytes, LEGACY_NUM_BUFFER_ALIGNMENT_BYTES);
@@ -1428,6 +1439,382 @@ public:
         return {combined_x, combined_topk_weights, event};
     }
 
+    std::tuple<torch::Tensor,
+               std::optional<torch::Tensor>,
+               std::optional<torch::Tensor>,
+               std::optional<torch::Tensor>,
+               std::vector<int>,
+               torch::Tensor,
+               std::optional<torch::Tensor>,
+               torch::Tensor,
+               std::optional<torch::Tensor>,
+               std::optional<EventHandle>>
+    dispatch_pcie(const torch::Tensor& x, const std::optional<torch::Tensor>& x_scales,
+                          const std::optional<torch::Tensor>& topk_idx, const std::optional<torch::Tensor>& topk_weights,
+                          const std::optional<torch::Tensor>& num_tokens_per_rank,
+                          const torch::Tensor& is_token_in_rank, const std::optional<torch::Tensor>& num_tokens_per_expert,
+                          int cached_num_recv_tokens,
+                          const std::optional<torch::Tensor>& cached_rdma_channel_prefix_matrix, const std::optional<torch::Tensor>& cached_recv_rdma_rank_prefix_sum,
+                          int expert_alignment,const Config& config, std::optional<EventHandle>& previous_event, bool async, bool allocate_on_comm_stream) {
+        pybind11::gil_scoped_release release;
+
+        const int num_channels = config.num_sms / 2;
+        EP_HOST_ASSERT(config.num_sms % 2 == 0);
+        // For now, we only support 2-32 ranks
+        EP_HOST_ASSERT(0 < num_ranks and num_ranks <= 32);
+
+        bool cached_mode = cached_rdma_channel_prefix_matrix.has_value();
+        if (cached_mode) {
+            EP_HOST_ASSERT(cached_rdma_channel_prefix_matrix.has_value());
+            EP_HOST_ASSERT(cached_recv_rdma_rank_prefix_sum.has_value());
+        } else {
+            EP_HOST_ASSERT(num_tokens_per_rank.has_value());
+            EP_HOST_ASSERT(num_tokens_per_expert.has_value());
+        }
+
+        // Type checks
+        EP_HOST_ASSERT(is_token_in_rank.scalar_type() == torch::kBool);
+        if (cached_mode) {
+            EP_HOST_ASSERT(cached_rdma_channel_prefix_matrix->scalar_type() == torch::kInt32);
+            EP_HOST_ASSERT(cached_recv_rdma_rank_prefix_sum->scalar_type() == torch::kInt32);
+        } else {
+            EP_HOST_ASSERT(num_tokens_per_rank->scalar_type() == torch::kInt32);
+            EP_HOST_ASSERT(num_tokens_per_expert->scalar_type() == torch::kInt32);
+        }
+
+        // Shape and contiguous checks
+        EP_HOST_ASSERT(x.dim() == 2 && x.is_contiguous());
+        EP_HOST_ASSERT((x.size(1) * x.element_size()) % sizeof(int4) == 0);
+        EP_HOST_ASSERT(is_token_in_rank.dim() == 2 && is_token_in_rank.is_contiguous());
+        EP_HOST_ASSERT(is_token_in_rank.size(0) == x.size(0) && is_token_in_rank.size(1) == num_ranks);
+        if (cached_mode) {
+            EP_HOST_ASSERT(cached_rdma_channel_prefix_matrix->dim() == 2 && cached_rdma_channel_prefix_matrix->is_contiguous());
+            EP_HOST_ASSERT(cached_rdma_channel_prefix_matrix->size(0) == num_ranks and cached_rdma_channel_prefix_matrix->size(1) == num_channels);
+            EP_HOST_ASSERT(cached_recv_rdma_rank_prefix_sum->dim() == 1 and cached_recv_rdma_rank_prefix_sum->is_contiguous());
+            EP_HOST_ASSERT(cached_recv_rdma_rank_prefix_sum->size(0) == num_ranks);
+        } else {
+            EP_HOST_ASSERT(num_tokens_per_rank->dim() == 1 and num_tokens_per_rank->is_contiguous());
+            EP_HOST_ASSERT(num_tokens_per_expert->dim() == 1 and num_tokens_per_expert->is_contiguous());
+            EP_HOST_ASSERT(num_tokens_per_rank->size(0) == num_ranks);
+            EP_HOST_ASSERT(num_tokens_per_expert->size(0) % num_ranks == 0);
+            EP_HOST_ASSERT(num_tokens_per_expert->size(0) / num_ranks <= LEGACY_NUM_MAX_LOCAL_EXPERTS);
+        }
+
+        auto num_tokens = static_cast<int>(x.size(0));
+        auto hidden = static_cast<int>(x.size(1));
+        auto hidden_int4 = static_cast<int>(x.size(1) * x.element_size() / sizeof(int4));
+        auto num_experts = cached_mode ? 0 : static_cast<int>(num_tokens_per_expert->size(0));
+        auto num_local_experts = num_experts / num_ranks;
+
+        // Top-k checks
+        int num_topk = 0;
+        topk_idx_t* topk_idx_ptr = nullptr;
+        float* topk_weights_ptr = nullptr;
+        EP_HOST_ASSERT(topk_idx.has_value() == topk_weights.has_value());
+        if (topk_idx.has_value()) {
+            num_topk = static_cast<int>(topk_idx->size(1));
+            EP_HOST_ASSERT(num_experts > 0);
+            EP_HOST_ASSERT(topk_idx->dim() == 2 && topk_idx->is_contiguous());
+            EP_HOST_ASSERT(topk_weights->dim() == 2 && topk_weights->is_contiguous());
+            EP_HOST_ASSERT(num_tokens == topk_idx->size(0) && num_tokens == topk_weights->size(0));
+            EP_HOST_ASSERT(num_topk == topk_weights->size(1));
+            EP_HOST_ASSERT(topk_idx->scalar_type() == c10::CppTypeToScalarType<topk_idx_t>::value);
+            EP_HOST_ASSERT(topk_weights->scalar_type() == torch::kFloat32);
+            topk_idx_ptr = topk_idx->data_ptr<topk_idx_t>();
+            topk_weights_ptr = topk_weights->data_ptr<float>();
+        }
+
+        // FP8 scales checks
+        float* x_scales_ptr = nullptr;
+        int num_scales = 0, scale_token_stride = 0, scale_hidden_stride = 0;
+        if (x_scales.has_value()) {
+            EP_HOST_ASSERT(x.element_size() == 1);
+            EP_HOST_ASSERT(x_scales->scalar_type() == torch::kFloat32 || x_scales->scalar_type() == torch::kInt);
+            EP_HOST_ASSERT(x_scales->dim() == 2);
+            EP_HOST_ASSERT(x_scales->size(0) == num_tokens);
+            num_scales = x_scales->dim() == 1 ? 1 : static_cast<int>(x_scales->size(1));
+            x_scales_ptr = static_cast<float*>(x_scales->data_ptr());
+            scale_token_stride = static_cast<int>(x_scales->stride(0));
+            scale_hidden_stride = static_cast<int>(x_scales->stride(1));
+        }
+
+        // Stream Management
+        auto compute_stream = at::cuda::getCurrentCUDAStream();
+        if (allocate_on_comm_stream) {
+            EP_HOST_ASSERT(previous_event.has_value() && async);
+            at::cuda::setCurrentCUDAStream(comm_stream);
+        }
+
+        if (previous_event.has_value()) {
+            stream_wait(comm_stream, previous_event.value());
+        } else {
+            // 让comm_stream等待compute_stream上的任务完成后再继续执行。
+            stream_wait(comm_stream, compute_stream);
+        }
+
+        // Allocate tensors for notify step
+        // Create handles (only return for non-cached mode)
+        int num_recv_tokens = -1;
+        auto rdma_channel_prefix_matrix = torch::Tensor();
+        auto recv_rdma_rank_prefix_sum = torch::Tensor();
+        std::vector<int> num_recv_tokens_per_expert_list;
+
+        if (cached_mode) {
+            num_recv_tokens = cached_num_recv_tokens;
+            rdma_channel_prefix_matrix = cached_rdma_channel_prefix_matrix.value();
+            recv_rdma_rank_prefix_sum = cached_recv_rdma_rank_prefix_sum.value();
+
+            // Just a barrier and clean flags
+            pcie::cached_notify_pcie(hidden_int4, num_scales, num_topk, num_topk,
+                                     num_ranks, num_channels, 0, nullptr,
+                                     rdma_buffer_ptr, config.num_max_rdma_chunked_recv_tokens,
+                                     rank, comm_stream,
+                                     config.get_pcie_buffer_size_hint(hidden_int4 * sizeof(int4), num_ranks),
+                                     true);
+        } else {
+            // Barrier or send sizes
+            rdma_channel_prefix_matrix = torch::empty({num_ranks, num_channels}, dtype(torch::kInt32).device(torch::kCUDA));
+            recv_rdma_rank_prefix_sum = torch::empty({num_ranks}, dtype(torch::kInt32).device(torch::kCUDA));
+
+            // Send sizes
+            *moe_recv_counter = -1, *moe_recv_rdma_counter = -1;
+            for (int i = 0; i < num_local_experts; ++ i)
+                moe_recv_expert_counter[i] = -1;
+
+            pcie::notify_dispatch_pcie(num_tokens_per_rank->data_ptr<int>(), moe_recv_counter_mapped, num_ranks,
+                                        num_tokens_per_expert->data_ptr<int>(),
+                                        moe_recv_expert_counter_mapped, num_experts,
+                                        is_token_in_rank.data_ptr<bool>(), num_tokens, num_channels,
+                                        hidden_int4, num_scales, num_topk, expert_alignment,
+                                        rdma_channel_prefix_matrix.data_ptr<int>(), recv_rdma_rank_prefix_sum.data_ptr<int>(),
+                                        rdma_buffer_ptr, config.num_max_rdma_chunked_recv_tokens,rank, comm_stream,
+                                        config.get_pcie_buffer_size_hint(hidden_int4 * sizeof(int4), num_ranks));
+            //Synchronize total received tokens and tokens per expert
+            auto start_time = std::chrono::high_resolution_clock::now();
+            while (true) {
+                // Read total count
+                num_recv_tokens = static_cast<int>(*moe_recv_counter);
+
+                // Read per-expert count
+                bool ready = (num_recv_tokens >= 0);
+                for (int i = 0; i < num_local_experts and ready; ++ i)
+                    ready &= moe_recv_expert_counter[i] >= 0;
+
+                if (ready)
+                    break;
+
+                // Timeout check
+                if (std::chrono::duration_cast<std::chrono::seconds>(std::chrono::high_resolution_clock::now() - start_time).count() > LEGACY_NUM_CPU_TIMEOUT_SECS) {
+                    printf("Global rank: %d, num_recv_tokens: %d\n", rank, num_recv_tokens);
+                    for (int i = 0; i < num_local_experts; ++ i)
+                        printf("moe_recv_expert_counter[%d]: %d\n", i, moe_recv_expert_counter[i]);
+                    throw std::runtime_error("DeepEP error: timeout (dispatch CPU)");
+                }
+            }
+            num_recv_tokens_per_expert_list = std::vector<int>(moe_recv_expert_counter, moe_recv_expert_counter + num_local_experts);
+        }
+        // Allocate new tensors
+        auto recv_x = torch::empty({num_recv_tokens, hidden}, x.options());
+        auto recv_topk_idx = std::optional<torch::Tensor>(), recv_topk_weights = std::optional<torch::Tensor>(), recv_x_scales = std::optional<torch::Tensor>();
+        auto recv_rdma_channel_prefix_matrix = std::optional<torch::Tensor>();
+        auto send_rdma_head = std::optional<torch::Tensor>();
+
+        // not cache mode
+        if (not cached_mode) {
+            recv_rdma_channel_prefix_matrix = torch::empty({num_ranks, num_channels}, dtype(torch::kInt32).device(torch::kCUDA));
+            send_rdma_head = torch::empty({num_tokens, num_ranks}, dtype(torch::kInt32).device(torch::kCUDA));
+        }
+
+
+        // Assign pointers
+        topk_idx_t* recv_topk_idx_ptr = nullptr;
+        float* recv_topk_weights_ptr = nullptr;
+        float* recv_x_scales_ptr = nullptr;
+        if (topk_idx.has_value()) {
+            recv_topk_idx = torch::empty({num_recv_tokens, num_topk}, topk_idx->options());
+            recv_topk_weights = torch::empty({num_recv_tokens, num_topk}, topk_weights->options());
+            recv_topk_idx_ptr = recv_topk_idx->data_ptr<topk_idx_t>();
+            recv_topk_weights_ptr = recv_topk_weights->data_ptr<float>();
+        }
+        if (x_scales.has_value()) {
+            recv_x_scales = x_scales->dim() == 1 ?
+                            torch::empty({num_recv_tokens}, x_scales->options()) :
+                            torch::empty({num_recv_tokens, num_scales}, x_scales->options());
+            recv_x_scales_ptr = static_cast<float*>(recv_x_scales->data_ptr());
+        }
+
+        // Launch Kernel
+        pcie::dispatch_pcie(
+            recv_x.data_ptr(), recv_x_scales_ptr, recv_topk_idx_ptr, recv_topk_weights_ptr,
+            x.data_ptr(), x_scales_ptr, topk_idx_ptr, topk_weights_ptr,
+            rdma_channel_prefix_matrix.data_ptr<int>(),
+            recv_rdma_rank_prefix_sum.data_ptr<int>(),
+            cached_mode ? nullptr : recv_rdma_channel_prefix_matrix->data_ptr<int>(),
+            cached_mode ? nullptr : send_rdma_head->data_ptr<int>(),
+            is_token_in_rank.data_ptr<bool>(),
+            num_tokens, hidden_int4, num_scales, num_topk, num_experts,num_local_experts,
+            scale_token_stride, scale_hidden_stride,
+            rdma_buffer_ptr, config.num_max_rdma_chunked_send_tokens, config.num_max_rdma_chunked_recv_tokens,
+            buffer_ptrs_gpu, rank, num_ranks, cached_mode, comm_stream, num_channels
+        );
+
+        // Stream Sync and Return
+        std::optional<EventHandle> event;
+        if (async) {
+            event = EventHandle(comm_stream);
+            for (auto& t: {x, is_token_in_rank, recv_x,rdma_channel_prefix_matrix, recv_rdma_rank_prefix_sum}) {
+                t.record_stream(comm_stream);
+                if (allocate_on_comm_stream)
+                    t.record_stream(compute_stream);
+            }
+            for (auto& to: {x_scales, topk_idx, topk_weights,
+                            num_tokens_per_rank, num_tokens_per_expert,
+                            recv_topk_idx, recv_topk_weights, recv_x_scales,
+                            recv_rdma_channel_prefix_matrix, send_rdma_head}) {
+                to.has_value() ? to->record_stream(comm_stream) : void();
+                if (allocate_on_comm_stream)
+                    to.has_value() ? to->record_stream(compute_stream) : void();
+            }
+        } else {
+            stream_wait(compute_stream, comm_stream);
+        }
+
+        if (allocate_on_comm_stream)
+            at::cuda::setCurrentCUDAStream(compute_stream);
+
+        return {recv_x, recv_x_scales, recv_topk_idx, recv_topk_weights, num_recv_tokens_per_expert_list,
+                rdma_channel_prefix_matrix,
+                recv_rdma_channel_prefix_matrix, recv_rdma_rank_prefix_sum,
+                send_rdma_head, event};
+    }
+
+    std::tuple<torch::Tensor, std::optional<torch::Tensor>, std::optional<EventHandle>>
+    combine_pcie(const torch::Tensor& recv_x, const std::optional<torch::Tensor>& recv_topk_weights,
+                         const std::optional<torch::Tensor>& bias_0, const std::optional<torch::Tensor>& bias_1,
+                         const torch::Tensor& combined_rdma_head,
+                         const torch::Tensor& recv_gbl_channel_prefix_matrix, const torch::Tensor& recv_rank_prefix_sum,
+                         int num_combined_tokens, const Config& config, std::optional<EventHandle>& previous_event, bool async, bool allocate_on_comm_stream) {
+        pybind11::gil_scoped_release release;
+
+        const int num_channels = config.num_sms / 2;
+        EP_HOST_ASSERT(config.num_sms % 2 == 0);
+
+        // Input tensor checks
+        EP_HOST_ASSERT(recv_x.dim() == 2 && recv_x.is_contiguous());
+        EP_HOST_ASSERT((recv_x.size(1) * recv_x.element_size()) % sizeof(int4) == 0);
+        EP_HOST_ASSERT(combined_rdma_head.dim() == 2 && combined_rdma_head.is_contiguous());
+        EP_HOST_ASSERT(recv_gbl_channel_prefix_matrix.dim() == 2 && recv_gbl_channel_prefix_matrix.is_contiguous());
+        EP_HOST_ASSERT(recv_rank_prefix_sum.dim() == 1 && recv_rank_prefix_sum.is_contiguous());
+        EP_HOST_ASSERT(recv_gbl_channel_prefix_matrix.size(0) == num_ranks);
+        EP_HOST_ASSERT(recv_gbl_channel_prefix_matrix.size(1) == num_channels);
+        EP_HOST_ASSERT(recv_rank_prefix_sum.size(0) == num_ranks);
+
+        auto num_recv_tokens = static_cast<int>(recv_x.size(0));
+        auto hidden = static_cast<int>(recv_x.size(1));
+        auto hidden_int4 = static_cast<int>(recv_x.size(1) * recv_x.element_size() / sizeof(int4));
+
+        // Top-k checks
+        int num_topk = 0;
+        float* recv_topk_weights_ptr = nullptr;
+        if (recv_topk_weights.has_value()) {
+            EP_HOST_ASSERT(recv_topk_weights->dim() == 2 && recv_topk_weights->is_contiguous());
+            EP_HOST_ASSERT(recv_topk_weights->size(0) == num_recv_tokens);
+            EP_HOST_ASSERT(recv_topk_weights->scalar_type() == torch::kFloat32);
+            num_topk = static_cast<int>(recv_topk_weights->size(1));
+            recv_topk_weights_ptr = recv_topk_weights->data_ptr<float>();
+        }
+
+        // Assign bias pointers
+        const void* bias_0_ptr = nullptr;
+        const void* bias_1_ptr = nullptr;
+        if (bias_0.has_value()) {
+            EP_HOST_ASSERT(bias_0->dim() == 2 && bias_0->is_contiguous());
+            EP_HOST_ASSERT(bias_0->scalar_type() == recv_x.scalar_type());
+            EP_HOST_ASSERT(bias_0->size(0) == num_combined_tokens and bias_0->size(1) == hidden);
+            bias_0_ptr = bias_0->data_ptr();
+        }
+        if (bias_1.has_value()) {
+            EP_HOST_ASSERT(bias_1->dim() == 2 && bias_1->is_contiguous());
+            EP_HOST_ASSERT(bias_1->scalar_type() == recv_x.scalar_type());
+            EP_HOST_ASSERT(bias_1->size(0) == num_combined_tokens and bias_1->size(1) == hidden);
+            bias_1_ptr = bias_1->data_ptr();
+        }
+
+        // Stream Management
+        auto compute_stream = at::cuda::getCurrentCUDAStream();
+        if (allocate_on_comm_stream) {
+            EP_HOST_ASSERT(previous_event.has_value() && async);
+            at::cuda::setCurrentCUDAStream(comm_stream);
+        }
+
+        if (previous_event.has_value()) {
+            stream_wait(comm_stream, previous_event.value());
+        } else {
+            stream_wait(comm_stream, compute_stream);
+        }
+
+        // Launch barrier and reset queue head and tail after the input stream is ready.
+        pcie::cached_notify_pcie(hidden_int4,
+                                 0,
+                                 0,
+                                 num_topk,
+                                 num_ranks,
+                                 num_channels,
+                                 num_combined_tokens,
+                                 combined_rdma_head.data_ptr<int>(),
+                                 rdma_buffer_ptr,
+                                 config.num_max_rdma_chunked_recv_tokens,
+                                 rank,
+                                 comm_stream,
+                                 config.get_pcie_buffer_size_hint(hidden_int4 * sizeof(int4), num_ranks),
+                                 false);
+
+        // Allocate output tensors
+        auto combined_x = torch::empty({num_combined_tokens, hidden}, recv_x.options());
+        auto combined_topk_weights = std::optional<torch::Tensor>();
+        float* combined_topk_weights_ptr = nullptr;
+        if (recv_topk_weights.has_value()) {
+            combined_topk_weights = torch::empty({num_combined_tokens, num_topk}, recv_topk_weights->options());
+            combined_topk_weights_ptr = combined_topk_weights->data_ptr<float>();
+        }
+
+        // Launch kernel
+        pcie::combine_pcie(
+            at::cuda::ScalarTypeToCudaDataType(recv_x.scalar_type()),
+            combined_x.data_ptr(), combined_topk_weights_ptr,
+            recv_x.data_ptr(), recv_topk_weights_ptr,
+            bias_0_ptr, bias_1_ptr,
+            combined_rdma_head.data_ptr<int>(),
+            recv_gbl_channel_prefix_matrix.data_ptr<int>(), recv_rank_prefix_sum.data_ptr<int>(),
+            num_recv_tokens, num_combined_tokens, hidden, num_topk,
+            rdma_buffer_ptr, config.num_max_rdma_chunked_send_tokens, config.num_max_rdma_chunked_recv_tokens,
+            rank, num_ranks, comm_stream, num_channels
+        );
+
+        // Stream Sync and Return
+        std::optional<EventHandle> event;
+        if (async) {
+            event = EventHandle(comm_stream);
+            for (auto& t: {recv_x, combined_rdma_head, recv_gbl_channel_prefix_matrix, recv_rank_prefix_sum, combined_x}) {
+                t.record_stream(comm_stream);
+                if (allocate_on_comm_stream)
+                    t.record_stream(compute_stream);
+            }
+            for (auto& to: {recv_topk_weights, bias_0, bias_1, combined_topk_weights}) {
+                to.has_value() ? to->record_stream(comm_stream) : void();
+                if (allocate_on_comm_stream)
+                    to.has_value() ? to->record_stream(compute_stream) : void();
+            }
+        } else {
+            stream_wait(compute_stream, comm_stream);
+        }
+
+        if (allocate_on_comm_stream)
+            at::cuda::setCurrentCUDAStream(compute_stream);
+
+        return {combined_x, combined_topk_weights, event};
+    }
+
     void clean_low_latency_buffer(int num_max_dispatch_tokens_per_rank, int hidden, int num_experts) {
         EP_HOST_ASSERT(low_latency_mode);
 
@@ -1757,7 +2144,8 @@ static void register_apis(pybind11::module_& m) {
              py::arg("num_max_rdma_chunked_send_tokens") = 6,
              py::arg("num_max_rdma_chunked_recv_tokens") = 256)
         .def("get_nvl_buffer_size_hint", &Config::get_nvl_buffer_size_hint)
-        .def("get_rdma_buffer_size_hint", &Config::get_rdma_buffer_size_hint);
+        .def("get_rdma_buffer_size_hint", &Config::get_rdma_buffer_size_hint)
+        .def("get_pcie_buffer_size_hint", &Config::get_pcie_buffer_size_hint);
     m.def("get_low_latency_rdma_size_hint", &get_low_latency_rdma_size_hint);
 
     pybind11::class_<EventHandle>(m, "EventHandle")
@@ -1765,7 +2153,7 @@ static void register_apis(pybind11::module_& m) {
         .def("current_stream_wait", &EventHandle::current_stream_wait);
 
     pybind11::class_<Buffer>(m, "Buffer")
-        .def(pybind11::init<int, int, int64_t, int64_t, bool, bool, bool, bool>())
+        .def(pybind11::init<int, int, int64_t, int64_t, bool, bool, bool, bool, bool>())
         .def("is_available", &Buffer::is_available)
         .def("get_num_rdma_ranks", &Buffer::get_num_rdma_ranks)
         .def("get_rdma_rank", &Buffer::get_rdma_rank)
@@ -1782,6 +2170,8 @@ static void register_apis(pybind11::module_& m) {
         .def("intranode_combine", &Buffer::intranode_combine)
         .def("internode_dispatch", &Buffer::internode_dispatch)
         .def("internode_combine", &Buffer::internode_combine)
+        .def("dispatch_pcie", &Buffer::dispatch_pcie)
+        .def("combine_pcie", &Buffer::combine_pcie)
         .def("clean_low_latency_buffer", &Buffer::clean_low_latency_buffer)
         .def("low_latency_dispatch", &Buffer::low_latency_dispatch)
         .def("low_latency_combine", &Buffer::low_latency_combine)

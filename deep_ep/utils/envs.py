@@ -142,13 +142,24 @@ def get_logical_domain_size(group: dist.ProcessGroup, allow_hybrid_mode: bool = 
     return _C.get_logical_domain_size(get_nccl_comm_handle(group).get(), allow_hybrid_mode)
 
 
-def check_nvlink_connections(group: dist.ProcessGroup) -> None:
+def check_nvlink_connections(group: dist.ProcessGroup,
+                             allow_nvlink_for_normal_mode: bool = True,
+                             allow_nvlink_for_low_latency_mode: bool = True,
+                             low_latency_mode: bool = False) -> None:
     """
     Check NVLink connection between every pair of GPUs.
 
     Arguments:
         group: the communication group.
+        allow_nvlink_for_normal_mode: whether normal mode may use NVLink. If false,
+            the caller uses the PCIe/RDMA path and this check is skipped.
+        allow_nvlink_for_low_latency_mode: whether low-latency mode may use NVLink.
+        low_latency_mode: whether the caller is using low-latency mode.
     """
+    allow_nvlink = allow_nvlink_for_low_latency_mode if low_latency_mode else allow_nvlink_for_normal_mode
+    if not allow_nvlink:
+        return
+
     # Check NVLink connection
     # NOTES: some A100 PCIE GPUs only have pairwise NVLink connection, so that we can only use EP2
     # TODO: check all cases, all local-node GPUs in the group should be connected via NVLink

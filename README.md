@@ -56,6 +56,8 @@ Comparing with V1, **V2 achieves up to 1.3x peak performance, while saving up to
 
 We omit results for larger EP configurations for the time being, but encourage interested users to benchmark them directly. Based on our internal experience, we expect the kernel to continue saturating hardware bandwidth at scale.
 
+The legacy normal-mode API can also operate without NVLink through its PCIe/RDMA path; see the [PCIe kernel documentation](docs/README_PCIe.md).
+
 For V1 performance data, see [docs/legacy.md](docs/legacy.md#performance).
 
 ## Quick start

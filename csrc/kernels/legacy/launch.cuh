@@ -58,6 +58,8 @@
             case_macro(4);                                 \
         case 8:                                            \
             case_macro(8);                                 \
+        case 16:                                           \
+            case_macro(16);                                \
         default:                                           \
             EP_HOST_ASSERT(false and "Unsupported ranks"); \
     }                                                      \
