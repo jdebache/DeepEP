@@ -1,3 +1,4 @@
+// Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #pragma once
 
 #include <deep_ep/common/exception.cuh>
