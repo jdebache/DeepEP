@@ -56,6 +56,62 @@ def per_token_cast_back(x_fp8: torch.Tensor, x_scales: torch.Tensor) -> torch.Te
     return (x_fp32_padded * x_scales).view(x_fp8_padded.shape).to(torch.bfloat16)[:, :n].contiguous()
 
 
+def pack_8xnvfp4_to_int32(x: torch.Tensor) -> torch.Tensor:
+    num_tokens, hidden = x.shape
+    nvfp4_table = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=torch.float32, device=x.device)
+    nvfp4_int = torch.arange(8, dtype=torch.int32, device=x.device)
+    sign = (x < 0).to(torch.int32)
+    indices = (x.abs().unsqueeze(-1) - nvfp4_table.view(1, 1, 8)).abs().argmin(dim=-1)
+    int32_elements = (sign << 3) + nvfp4_int[indices]
+    int32_elements = int32_elements.reshape(num_tokens, hidden // 8, 8)
+    shifts = torch.tensor([28, 24, 20, 16, 12, 8, 4, 0], dtype=torch.int32, device=x.device)
+    return (int32_elements << shifts).view(torch.uint32).sum(dim=-1).to(torch.uint32).view(torch.int32)
+
+
+def quantize_bfloat16_to_nvfp4(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Reference quantizer for the packed NVFP4 transport tests."""
+    assert x.dim() == 2 and x.size(1) % 64 == 0
+    m, n = x.shape
+    x_global_amax = x.abs().float().amax(dim=1).view(m, 1).clamp(1e-4)
+    sf_scales = (6.0 * 448.0) / x_global_amax
+    x_view = (x * sf_scales).view(m, n).view(m, -1, 16)
+    x_amax = x_view.abs().float().amax(dim=2).clamp(1e-4)
+    x_quantized = (x_view * (6.0 / x_amax.unsqueeze(2))).view(m, n)
+    x_nvfp4_packed = pack_8xnvfp4_to_int32(x_quantized)
+    x_scales = (x_amax / 6.0).to(torch.float8_e4m3fn).view(torch.int32)
+    return x_nvfp4_packed, x_scales, sf_scales
+
+
+def int32_to_8floats_lookup(tensor: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    assert tensor.dtype == torch.int32
+    assert table.ndim == 1 and table.numel() == 16
+    values = []
+    for i in range(8):
+        indices = ((tensor >> ((7 - i) * 4)) & 0xF).long()
+        values.append(table[indices].unsqueeze(-1))
+    output = torch.cat(values, dim=-1)
+    return output.reshape(*output.shape[:-2], -1) if output.ndim > 2 else output
+
+
+def dequantize_nvfp4_back_to_bfloat16(x_nvfp4: torch.Tensor,
+                                      x_scales: torch.Tensor,
+                                      x_sf_scale: torch.Tensor,
+                                      use_ue8m0_for_nvfp4_sf: bool = False) -> torch.Tensor:
+    """Reference dequantizer for packed NVFP4 tensors returned by dispatch."""
+    nvfp4_table = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6],
+                               dtype=torch.float32,
+                               device=x_nvfp4.device)
+    if use_ue8m0_for_nvfp4_sf:
+        x_scales = (x_scales.view(torch.int8).to(torch.int32) << 23).view(torch.float32)
+    else:
+        x_scales = x_scales.view(torch.float8_e4m3fn).to(torch.float32)
+    x_scales = x_scales * x_sf_scale.reciprocal()
+    x_fp32 = int32_to_8floats_lookup(x_nvfp4, nvfp4_table)
+    x_fp32 = x_fp32.view(*x_fp32.shape[:-1], -1, 16)
+    x_fp32 = x_fp32 * x_scales.view(*x_scales.shape[:-1], -1, 1)
+    return x_fp32.view(*x_nvfp4.shape[:-1], -1).to(torch.bfloat16)
+
+
 def inplace_unique(x: torch.Tensor, num_slots: int) -> None:
     assert x.dim() == 2
     mask = x < 0

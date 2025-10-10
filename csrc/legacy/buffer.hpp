@@ -418,6 +418,7 @@ public:
                std::optional<torch::Tensor>,
                std::optional<torch::Tensor>,
                std::optional<torch::Tensor>,
+               std::optional<torch::Tensor>,
                std::vector<int>,
                torch::Tensor,
                torch::Tensor,
@@ -438,6 +439,8 @@ public:
                        int expert_alignment,
                        int num_worst_tokens,
                        const Config& config,
+                       bool use_nvfp4,
+                       const std::optional<torch::Tensor>& sf_scale_for_nvfp4,
                        std::optional<EventHandle>& previous_event,
                        bool async,
                        bool allocate_on_comm_stream) {
@@ -497,23 +500,44 @@ public:
             EP_HOST_ASSERT(topk_weights->dim() == 2 and topk_weights->is_contiguous());
             EP_HOST_ASSERT(num_tokens == topk_idx->size(0) and num_tokens == topk_weights->size(0));
             EP_HOST_ASSERT(num_topk == topk_weights->size(1));
+            EP_HOST_ASSERT(topk_idx->scalar_type() == c10::CppTypeToScalarType<topk_idx_t>::value);
             EP_HOST_ASSERT(topk_weights->scalar_type() == torch::kFloat32);
             topk_idx_ptr = topk_idx->data_ptr<topk_idx_t>();
             topk_weights_ptr = topk_weights->data_ptr<float>();
         }
 
-        // FP8 scales checks
+        // FP8/NVFP4 scale checks
         float* x_scales_ptr = nullptr;
+        float* sf_scale_for_nvfp4_ptr = nullptr;
         int num_scales = 0, scale_token_stride = 0, scale_hidden_stride = 0;
+        int num_sf_scales_for_nvfp4 = 0;
+        int sf_scale_for_nvfp4_token_stride = 0, sf_scale_for_nvfp4_hidden_stride = 0;
+        EP_HOST_ASSERT(use_nvfp4 == sf_scale_for_nvfp4.has_value());
+        EP_HOST_ASSERT(not use_nvfp4 or x_scales.has_value());
         if (x_scales.has_value()) {
-            EP_HOST_ASSERT(x.element_size() == 1);
-            EP_HOST_ASSERT(x_scales->scalar_type() == torch::kFloat32 or x_scales->scalar_type() == torch::kInt);
             EP_HOST_ASSERT(x_scales->dim() == 2);
             EP_HOST_ASSERT(x_scales->size(0) == num_tokens);
-            num_scales = x_scales->dim() == 1 ? 1 : static_cast<int>(x_scales->size(1));
+            if (use_nvfp4) {
+                // Packed NVFP4 values and their packed E4M3 block scales are transported as int32 words.
+                EP_HOST_ASSERT(x.scalar_type() == torch::kInt32);
+                EP_HOST_ASSERT(x_scales->scalar_type() == torch::kInt32);
+            } else {
+                EP_HOST_ASSERT(x.element_size() == 1);
+                EP_HOST_ASSERT(x_scales->scalar_type() == torch::kFloat32 or x_scales->scalar_type() == torch::kInt32);
+            }
+            num_scales = static_cast<int>(x_scales->size(1));
             x_scales_ptr = static_cast<float*>(x_scales->data_ptr());
             scale_token_stride = static_cast<int>(x_scales->stride(0));
             scale_hidden_stride = static_cast<int>(x_scales->stride(1));
+        }
+        if (sf_scale_for_nvfp4.has_value()) {
+            EP_HOST_ASSERT(sf_scale_for_nvfp4->scalar_type() == torch::kFloat32);
+            EP_HOST_ASSERT(sf_scale_for_nvfp4->dim() == 2);
+            EP_HOST_ASSERT(sf_scale_for_nvfp4->size(0) == num_tokens);
+            num_sf_scales_for_nvfp4 = static_cast<int>(sf_scale_for_nvfp4->size(1));
+            sf_scale_for_nvfp4_ptr = sf_scale_for_nvfp4->data_ptr<float>();
+            sf_scale_for_nvfp4_token_stride = static_cast<int>(sf_scale_for_nvfp4->stride(0));
+            sf_scale_for_nvfp4_hidden_stride = static_cast<int>(sf_scale_for_nvfp4->stride(1));
         }
 
         // Allocate all tensors on comm stream if set
@@ -614,7 +638,7 @@ public:
         auto recv_x = torch::empty({num_recv_tokens, hidden}, x.options());
         auto recv_src_idx = torch::empty({num_recv_tokens}, dtype(torch::kInt32).device(torch::kCUDA));
         auto recv_topk_idx = std::optional<torch::Tensor>(), recv_topk_weights = std::optional<torch::Tensor>(),
-             recv_x_scales = std::optional<torch::Tensor>();
+             recv_x_scales = std::optional<torch::Tensor>(), recv_sf_scale_for_nvfp4 = std::optional<torch::Tensor>();
         auto recv_channel_prefix_matrix = torch::empty({num_ranks, num_channels}, dtype(torch::kInt32).device(torch::kCUDA));
         auto send_head = torch::empty({num_tokens, num_ranks}, dtype(torch::kInt32).device(torch::kCUDA));
 
@@ -622,6 +646,7 @@ public:
         topk_idx_t* recv_topk_idx_ptr = nullptr;
         float* recv_topk_weights_ptr = nullptr;
         float* recv_x_scales_ptr = nullptr;
+        float* recv_sf_scale_for_nvfp4_ptr = nullptr;
         if (topk_idx.has_value()) {
             recv_topk_idx = torch::empty({num_recv_tokens, num_topk}, topk_idx->options());
             recv_topk_weights = torch::empty({num_recv_tokens, num_topk}, topk_weights->options());
@@ -632,6 +657,10 @@ public:
             recv_x_scales = x_scales->dim() == 1 ? torch::empty({num_recv_tokens}, x_scales->options())
                                                  : torch::empty({num_recv_tokens, num_scales}, x_scales->options());
             recv_x_scales_ptr = static_cast<float*>(recv_x_scales->data_ptr());
+        }
+        if (sf_scale_for_nvfp4.has_value()) {
+            recv_sf_scale_for_nvfp4 = torch::empty({num_recv_tokens, num_sf_scales_for_nvfp4}, sf_scale_for_nvfp4->options());
+            recv_sf_scale_for_nvfp4_ptr = recv_sf_scale_for_nvfp4->data_ptr<float>();
         }
 
         // Dispatch
@@ -644,10 +673,13 @@ public:
                 num_channels * num_ranks * config.num_max_nvl_chunked_recv_tokens * sizeof(int) +                     // Source index buffer
                 num_channels * num_ranks * config.num_max_nvl_chunked_recv_tokens * num_topk * sizeof(topk_idx_t) +   // Top-k index buffer
                 num_channels * num_ranks * config.num_max_nvl_chunked_recv_tokens * num_topk * sizeof(float) +        // Top-k weight buffer
-                num_channels * num_ranks * config.num_max_nvl_chunked_recv_tokens * sizeof(float) * num_scales        // FP8 scale buffer
+                num_channels * num_ranks * config.num_max_nvl_chunked_recv_tokens * sizeof(float) * num_scales +      // FP8/NVFP4 block-scale buffer
+                num_channels * num_ranks * config.num_max_nvl_chunked_recv_tokens * sizeof(float) *
+                    num_sf_scales_for_nvfp4  // NVFP4 per-token scale buffer
             <= num_nvl_bytes);
         intranode::dispatch(recv_x.data_ptr(),
                             recv_x_scales_ptr,
+                            recv_sf_scale_for_nvfp4_ptr,
                             recv_src_idx.data_ptr<int>(),
                             recv_topk_idx_ptr,
                             recv_topk_weights_ptr,
@@ -655,6 +687,7 @@ public:
                             send_head.data_ptr<int>(),
                             x.data_ptr(),
                             x_scales_ptr,
+                            sf_scale_for_nvfp4_ptr,
                             topk_idx_ptr,
                             topk_weights_ptr,
                             is_token_in_rank.data_ptr<bool>(),
@@ -665,8 +698,11 @@ public:
                             num_topk,
                             num_experts,
                             num_scales,
+                            num_sf_scales_for_nvfp4,
                             scale_token_stride,
                             scale_hidden_stride,
+                            sf_scale_for_nvfp4_token_stride,
+                            sf_scale_for_nvfp4_hidden_stride,
                             buffer_ptrs_gpu,
                             rank,
                             num_ranks,
@@ -692,6 +728,7 @@ public:
                     t.record_stream(compute_stream);
             }
             for (auto& to : {x_scales,
+                             sf_scale_for_nvfp4,
                              topk_idx,
                              topk_weights,
                              num_tokens_per_rank,
@@ -700,7 +737,8 @@ public:
                              cached_rank_prefix_matrix,
                              recv_topk_idx,
                              recv_topk_weights,
-                             recv_x_scales}) {
+                             recv_x_scales,
+                             recv_sf_scale_for_nvfp4}) {
                 to.has_value() ? to->record_stream(comm_stream) : void();
                 if (allocate_on_comm_stream)
                     to.has_value() ? to->record_stream(compute_stream) : void();
@@ -716,6 +754,7 @@ public:
         // Return values
         return {recv_x,
                 recv_x_scales,
+                recv_sf_scale_for_nvfp4,
                 recv_topk_idx,
                 recv_topk_weights,
                 num_recv_tokens_per_expert_list,
