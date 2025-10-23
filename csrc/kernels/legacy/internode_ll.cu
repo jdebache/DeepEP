@@ -125,7 +125,130 @@ void clean_low_latency_buffer(int* clean_0,
                   sync_buffer_ptr);
 }
 
-template <bool kUseFP8, bool kUseUE8M0, int kHidden>
+struct PackedVec {
+    __nv_bfloat162 elts[4];
+};
+
+__device__ __forceinline__ float reciprocal_approximate_ftz(float value) {
+    float result;
+    asm volatile("rcp.approx.ftz.f32 %0, %1;\n" : "=f"(result) : "f"(value));
+    return result;
+}
+
+__device__ __forceinline__ uint8_t float_to_e2m1(float value) {
+    // E2M1 positive finite values are {0, 0.5, 1, 1.5, 2, 3, 4, 6}.
+    // Alternate strict/non-strict midpoint comparisons implement round-to-nearest-even.
+    const auto sign = static_cast<uint8_t>((__float_as_uint(value) >> 31) & 1);
+    const auto abs_value = fabsf(value);
+    uint8_t magnitude;
+    if (abs_value <= 0.25f)
+        magnitude = 0;
+    else if (abs_value < 0.75f)
+        magnitude = 1;
+    else if (abs_value <= 1.25f)
+        magnitude = 2;
+    else if (abs_value < 1.75f)
+        magnitude = 3;
+    else if (abs_value <= 2.5f)
+        magnitude = 4;
+    else if (abs_value < 3.5f)
+        magnitude = 5;
+    else if (abs_value <= 5.0f)
+        magnitude = 6;
+    else
+        magnitude = 7;
+    return static_cast<uint8_t>((sign << 3) | magnitude);
+}
+
+__device__ __forceinline__ uint32_t fp32_vec_to_e2m1(float2 (&values)[4]) {
+#if defined(CUDA_VERSION) && CUDA_VERSION >= 12080
+#if defined(__CUDA_ARCH_HAS_FEATURE__)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && __CUDA_ARCH_HAS_FEATURE__(SM100_ALL)
+    uint32_t result;
+    asm volatile(
+        "{\n"
+        ".reg .b8 byte0;\n"
+        ".reg .b8 byte1;\n"
+        ".reg .b8 byte2;\n"
+        ".reg .b8 byte3;\n"
+        "cvt.rn.satfinite.e2m1x2.f32 byte0, %2, %1;\n"
+        "cvt.rn.satfinite.e2m1x2.f32 byte1, %4, %3;\n"
+        "cvt.rn.satfinite.e2m1x2.f32 byte2, %6, %5;\n"
+        "cvt.rn.satfinite.e2m1x2.f32 byte3, %8, %7;\n"
+        "mov.b32 %0, {byte0, byte1, byte2, byte3};\n"
+        "}"
+        : "=r"(result)
+        : "f"(values[0].x),
+          "f"(values[0].y),
+          "f"(values[1].x),
+          "f"(values[1].y),
+          "f"(values[2].x),
+          "f"(values[2].y),
+          "f"(values[3].x),
+          "f"(values[3].y));
+    return result;
+#endif
+#endif
+#endif
+    uint32_t result = 0;
+    for (int i = 0; i < 4; ++i) {
+        result |= static_cast<uint32_t>(float_to_e2m1(values[i].x) & 0xf) << (8 * i);
+        result |= static_cast<uint32_t>(float_to_e2m1(values[i].y) & 0xf) << (8 * i + 4);
+    }
+    return result;
+}
+
+template <int kScaleVectorSize, bool kUseUE8M0Scale>
+__device__ __forceinline__ uint32_t cvt_warp_bf16_to_fp4(PackedVec& values, float global_scale, uint8_t* scale_out) {
+    constexpr int kElementsPerThread = 8;
+    auto local_max = __habs2(values.elts[0]);
+    #pragma unroll
+    for (int i = 1; i < kElementsPerThread / 2; ++i)
+        local_max = __hmax2(local_max, __habs2(values.elts[i]));
+
+    constexpr int kThreadsPerScale = kScaleVectorSize / kElementsPerThread;
+    EP_STATIC_ASSERT(kThreadsPerScale == 2 or kThreadsPerScale == 4, "Invalid number of threads per scale");
+    local_max = __hmax2(__shfl_xor_sync(0xffffffff, local_max, 1), local_max);
+    if constexpr (kThreadsPerScale == 4)
+        local_max = __hmax2(__shfl_xor_sync(0xffffffff, local_max, 2), local_max);
+    float vector_max = static_cast<float>(__hmax(local_max.x, local_max.y));
+
+    uint8_t fp8_scale;
+    float output_scale;
+    if constexpr (kUseUE8M0Scale) {
+        const auto scale_value = vector_max * reciprocal_approximate_ftz(6.0f);
+        if (scale_value == 0.0f) {
+            fp8_scale = 0;
+            output_scale = 1.0f;
+        } else {
+            // UE8M0 stores a biased power-of-two exponent. Rounding toward +inf
+            // is equivalent to taking ceil(log2(scale_value)). BF16 inputs bound
+            // the normal exponent range, while the clamps also handle Inf/NaN.
+            const auto scale_exponent = max(-126, min(127, fast_log2_ceil(scale_value)));
+            fp8_scale = static_cast<uint8_t>(scale_exponent + 127);
+            output_scale = fast_pow2(-scale_exponent);
+        }
+    } else {
+        auto scale_value = global_scale * (vector_max * reciprocal_approximate_ftz(6.0f));
+        __nv_fp8_e4m3 scale = __nv_fp8_e4m3(scale_value);
+        fp8_scale = scale.__x;
+        scale_value = static_cast<float>(scale);
+        output_scale = scale_value != 0 ? reciprocal_approximate_ftz(scale_value * reciprocal_approximate_ftz(global_scale)) : 0.0f;
+    }
+    if (scale_out != nullptr)
+        *scale_out = fp8_scale;
+
+    float2 fp32_values[kElementsPerThread / 2];
+    #pragma unroll
+    for (int i = 0; i < kElementsPerThread / 2; ++i) {
+        fp32_values[i] = __bfloat1622float2(values.elts[i]);
+        fp32_values[i].x *= output_scale;
+        fp32_values[i].y *= output_scale;
+    }
+    return fp32_vec_to_e2m1(fp32_values);
+}
+
+template <bool kUseFP8, bool kUseUE8M0, bool kUseNVFP4, bool kUseUE8M0ForNVFP4SF, int kHidden>
 __global__ __launch_bounds__(1024, 1) void dispatch(void* packed_recv_x,
                                                     void* packed_recv_x_scales,
                                                     int* packed_recv_src_info,
@@ -134,6 +257,7 @@ __global__ __launch_bounds__(1024, 1) void dispatch(void* packed_recv_x,
                                                     int* mask_buffer_ptr,
                                                     int* cumulative_local_expert_recv_stats,
                                                     int64_t* dispatch_wait_recv_cost_stats,
+                                                    const float* x_global_scale,
                                                     void* rdma_recv_x,
                                                     int* rdma_recv_count,
                                                     void* rdma_x,
@@ -163,21 +287,25 @@ __global__ __launch_bounds__(1024, 1) void dispatch(void* packed_recv_x,
     const auto sub_warp_id = warp_id % num_warps_per_group;
     const auto responsible_expert_idx = sm_id * num_warp_groups + warp_group_id;
 
-    // May extract UE8M0 from the scales
-    using scale_t = std::conditional_t<kUseUE8M0, uint8_t, float>;
-    using packed_t = std::conditional_t<kUseUE8M0, uint32_t, float>;
+    // May extract UE8M0 from the scales. NVFP4 scales are always byte-sized.
+    using scale_t = std::conditional_t<kUseUE8M0 or kUseNVFP4, uint8_t, float>;
+    using packed_t = std::conditional_t<kUseUE8M0 or kUseNVFP4, uint32_t, float>;
     EP_STATIC_ASSERT(sizeof(packed_t) % sizeof(scale_t) == 0, "Invalid vector length");
+    EP_STATIC_ASSERT(not(kUseFP8 and kUseNVFP4), "FP8 and NVFP4 cannot be enabled together");
 
-    // FP8 staffs
-    constexpr int kNumPerChannels = 128;
+    // Quantized data layout
+    constexpr int kNumPerChannels = kUseNVFP4 ? 16 : 128;
     const int num_scales = kHidden / kNumPerChannels;
-    const size_t hidden_bytes = kHidden * (kUseFP8 ? sizeof(__nv_fp8_storage_t) : sizeof(nv_bfloat16));
+    constexpr size_t hidden_bytes = kUseNVFP4 ? kHidden * sizeof(__nv_fp8_storage_t) / 2
+                                               : kHidden * (kUseFP8 ? sizeof(__nv_fp8_storage_t) : sizeof(nv_bfloat16));
     const size_t hidden_int4 = hidden_bytes / sizeof(int4);
 
-    // Message package: index at source (int), 3 reserved int fields, hidden data, FP8 scales
+    // Message package: index at source (int), 3 reserved int fields, hidden data, quantization scales
     // NOTES: currently we have 3 reserved int fields for future use
-    using vec_t = std::conditional_t<kUseFP8, int2, int4>;
-    const size_t num_bytes_per_msg = sizeof(int4) + (kUseFP8 ? (kHidden + num_scales * sizeof(float)) : (kHidden * sizeof(nv_bfloat16)));
+    using vec_t = std::conditional_t<kUseNVFP4, int32_t, std::conditional_t<kUseFP8, int2, int4>>;
+    using rdma_x_scale_t = std::conditional_t<kUseNVFP4, uint8_t, float>;
+    const size_t num_bytes_per_msg =
+        sizeof(int4) + ((kUseFP8 or kUseNVFP4) ? hidden_bytes + num_scales * sizeof(rdma_x_scale_t) : hidden_bytes);
     const size_t num_int4_per_msg = num_bytes_per_msg / sizeof(int4);
     EP_DEVICE_ASSERT(num_bytes_per_msg % sizeof(int4) == 0);
 
@@ -203,13 +331,19 @@ __global__ __launch_bounds__(1024, 1) void dispatch(void* packed_recv_x,
             const auto x_int4 = static_cast<const int4*>(x) + token_idx * hidden_bf16_int4;
             const auto rdma_x_src_idx = reinterpret_cast<int*>(static_cast<uint8_t*>(rdma_x) + token_idx * num_bytes_per_msg);
             const auto rdma_x_vec = reinterpret_cast<vec_t*>(reinterpret_cast<uint8_t*>(rdma_x_src_idx) + sizeof(int4));
-            const auto rdma_x_scales = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(rdma_x_vec) + hidden_bytes);
+            const auto rdma_x_scales = reinterpret_cast<rdma_x_scale_t*>(reinterpret_cast<uint8_t*>(rdma_x_vec) + hidden_bytes);
 
             // Overlap top-k index read and source token index writes
             auto dst_expert_idx = warp_id < num_topk ? static_cast<int>(__ldg(topk_idx + token_idx * num_topk + warp_id)) : -1;
             thread_id == 0 ? (*rdma_x_src_idx = token_idx) : 0;
 
-            // FP8 cast
+            float global_scale = 1.0f;
+            if constexpr (kUseNVFP4) {
+                EP_DEVICE_ASSERT(x_global_scale != nullptr);
+                global_scale = __ldg(x_global_scale);
+            }
+
+            // FP8/NVFP4 cast
             EP_STATIC_ASSERT(hidden_bf16_int4 % 32 == 0, "Must use the full warp to reduce");
             #pragma unroll
             for (int i = thread_id; i < hidden_bf16_int4; i += num_threads) {
@@ -243,6 +377,15 @@ __global__ __launch_bounds__(1024, 1) void dispatch(void* packed_recv_x,
                         fp8x2_values[j / 2] = __nv_cvt_float2_to_fp8x2(fp32x2, __NV_SATFINITE, __NV_E4M3);
                     }
                     rdma_x_vec[i] = int2_value;
+                } else if constexpr (kUseNVFP4) {
+                    uint8_t scale;
+                    auto values = *reinterpret_cast<PackedVec*>(&int4_value);
+                    auto result = cvt_warp_bf16_to_fp4<kNumPerChannels, kUseUE8M0ForNVFP4SF>(values, global_scale, &scale);
+                    if (lane_id % 2 == 0) {
+                        EP_DEVICE_ASSERT((i * kNumElemsPerRead) % kNumPerChannels == 0);
+                        rdma_x_scales[i * kNumElemsPerRead / kNumPerChannels] = scale;
+                    }
+                    rdma_x_vec[i] = *reinterpret_cast<vec_t*>(&result);
                 } else {
                     // Reinterpret-cast is for C++14 compatibility
                     rdma_x_vec[i] = *reinterpret_cast<vec_t*>(&int4_value);
@@ -369,9 +512,11 @@ LOW_LATENCY_DISPATCH_RECV:
             static_cast<int4*>(packed_recv_x) + local_expert_idx * num_ranks * num_max_dispatch_tokens_per_rank * hidden_int4;
         const auto recv_src_info = packed_recv_src_info + local_expert_idx * num_ranks * num_max_dispatch_tokens_per_rank;
         const auto recv_range = packed_recv_layout_range + local_expert_idx * num_ranks;
+        const auto num_scale_tokens =
+            kUseNVFP4 ? align_up<int>(num_ranks * num_max_dispatch_tokens_per_rank, 128) : num_ranks * num_max_dispatch_tokens_per_rank;
         const auto num_aligned_scales = align_up<int>(num_scales, sizeof(float) / sizeof(scale_t));
-        const auto recv_x_scales = static_cast<scale_t*>(packed_recv_x_scales) +
-            local_expert_idx * num_ranks * num_max_dispatch_tokens_per_rank * num_aligned_scales;
+        const auto recv_x_scales =
+            static_cast<scale_t*>(packed_recv_x_scales) + local_expert_idx * num_scale_tokens * num_aligned_scales;
 
         // Shared between sub-warps in warp groups
         __shared__ int shared_num_recv_tokens[kNumMaxWarpGroups], shared_recv_token_begin_idx[kNumMaxWarpGroups];
@@ -421,7 +566,6 @@ LOW_LATENCY_DISPATCH_RECV:
         recv_token_begin_idx = shared_recv_token_begin_idx[warp_group_id];
 
         // Copy tokens
-        EP_DEVICE_ASSERT(num_scales <= 64);
         for (int i = sub_warp_id; i < num_recv_tokens; i += num_warps_per_group) {
             // Copy source info
             const auto src_src_idx = reinterpret_cast<int*>(rdma_recv_x_uint8 + i * num_bytes_per_msg);
@@ -437,6 +581,7 @@ LOW_LATENCY_DISPATCH_RECV:
 
             // Copy scales
             if constexpr (kUseFP8) {
+                EP_DEVICE_ASSERT(num_scales <= 64);
                 // Equivalent CuTe layout:
                 //   (num_tokens, (num_packed, num_elems_per_pack)):(num_elems_per_pack, (num_tokens * num_elems_per_pack, 1))
                 const auto src_scales = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(src_data) + hidden_bytes);
@@ -456,6 +601,28 @@ LOW_LATENCY_DISPATCH_RECV:
                     auto scale = extract_required_scale_format<kUseUE8M0>(ld_nc_global(src_scales + lane_id + 32));
                     recv_x_scales[token_idx * token_stride + pack_idx * pack_stride + elem_idx] = scale;
                 }
+            } else if constexpr (kUseNVFP4) {
+                // Physical output layout: (local_expert, rounded_m, rounded_k, 32, 4, 4).
+                const auto src_scales = reinterpret_cast<uint8_t*>(reinterpret_cast<uint8_t*>(src_data) + hidden_bytes);
+                constexpr int kElementsPerPack = sizeof(packed_t) / sizeof(scale_t);
+                const auto token_idx = recv_token_begin_idx + i;
+                const auto rounded_k_packs = align_up<int>(num_scales, kElementsPerPack) / kElementsPerPack;
+                const auto dim0_stride = rounded_k_packs * 128 * kElementsPerPack;
+                const auto dim1_stride = 128 * kElementsPerPack;
+                const auto dim2_stride = 4 * kElementsPerPack;
+                const auto dim3_stride = kElementsPerPack;
+                const auto dim0_offset = token_idx / 128;
+                const auto dim2_offset = token_idx % 32;
+                const auto dim3_offset = token_idx % 128 / 32;
+
+                #pragma unroll
+                for (int j = lane_id; j < num_scales; j += 32) {
+                    const auto dim1_offset = j / kElementsPerPack;
+                    const auto dim4_offset = j % kElementsPerPack;
+                    const auto offset = dim0_offset * dim0_stride + dim1_offset * dim1_stride + dim2_offset * dim2_stride +
+                        dim3_offset * dim3_stride + dim4_offset;
+                    recv_x_scales[offset] = ld_nc_global(src_scales + j);
+                }
             }
         }
     }
@@ -469,6 +636,7 @@ void dispatch(void* packed_recv_x,
               int* mask_buffer_ptr,
               int* cumulative_local_expert_recv_stats,
               int64_t* dispatch_wait_recv_cost_stats,
+              const float* x_global_scale,
               void* rdma_recv_x,
               int* rdma_recv_count,
               void* rdma_x,
@@ -486,6 +654,8 @@ void dispatch(void* packed_recv_x,
               bool use_fp8,
               bool round_scale,
               bool use_ue8m0,
+              bool use_nvfp4,
+              bool use_ue8m0_for_sf,
               void* workspace,
               int num_device_sms,
               cudaStream_t stream,
@@ -508,14 +678,21 @@ void dispatch(void* packed_recv_x,
     // FP8 checks
     if (use_ue8m0)
         EP_HOST_ASSERT(round_scale and "UE8M0 SF requires `round_scale=True`");
+    EP_HOST_ASSERT(not(use_fp8 and use_nvfp4));
+    EP_HOST_ASSERT(not use_ue8m0_for_sf or use_nvfp4);
+    EP_HOST_ASSERT(not use_nvfp4 or x_global_scale != nullptr);
 
-#define DISPATCH_LAUNCH_CASE(hidden)                         \
-    {                                                        \
-        auto dispatch_func = dispatch<false, false, hidden>; \
-        if (use_fp8 and not use_ue8m0)                       \
-            dispatch_func = dispatch<true, false, hidden>;   \
-        if (use_fp8 and use_ue8m0)                           \
-            dispatch_func = dispatch<true, true, hidden>;    \
+#define DISPATCH_LAUNCH_CASE(hidden)                                       \
+    {                                                                      \
+        auto dispatch_func = dispatch<false, false, false, false, hidden>; \
+        if (use_fp8 and not use_ue8m0)                                     \
+            dispatch_func = dispatch<true, false, false, false, hidden>;   \
+        if (use_fp8 and use_ue8m0)                                         \
+            dispatch_func = dispatch<true, true, false, false, hidden>;    \
+        if (use_nvfp4 and not use_ue8m0_for_sf)                            \
+            dispatch_func = dispatch<false, false, true, false, hidden>;   \
+        if (use_nvfp4 and use_ue8m0_for_sf)                                \
+            dispatch_func = dispatch<false, false, true, true, hidden>;    \
         LAUNCH_KERNEL(&cfg,                                  \
                       dispatch_func,                         \
                       packed_recv_x,                         \
@@ -526,6 +703,7 @@ void dispatch(void* packed_recv_x,
                       mask_buffer_ptr,                       \
                       cumulative_local_expert_recv_stats,    \
                       dispatch_wait_recv_cost_stats,         \
+                      x_global_scale,                        \
                       rdma_recv_x,                           \
                       rdma_recv_count,                       \
                       rdma_x,                                \

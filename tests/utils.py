@@ -11,6 +11,8 @@ import torch
 import torch.distributed as dist
 from typing import Optional, Tuple, Union
 
+BLOCK_SIZE = 16
+
 
 def init_dist(local_rank: int, num_local_ranks: int):
     # NOTES: you may rewrite this function with your own cluster settings
@@ -71,7 +73,46 @@ def per_token_cast_back(x_fp8: torch.Tensor, x_scales: torch.Tensor):
         x_scales = x_scales.view(dtype=torch.float)
     x_fp32_padded = x_fp8_padded.to(torch.float32).view(x_fp8.size(0), -1, 128)
     x_scales = x_scales.view(x_fp8.size(0), -1, 1)
-    return (x_fp32_padded * x_scales).view(x_fp8_padded.shape).to(torch.bfloat16)[:,:n].contiguous()
+    return (x_fp32_padded * x_scales).view(x_fp8_padded.shape).to(torch.bfloat16)[:, :n].contiguous()
+
+
+def get_global_token_idxs(recv_count: torch.Tensor, recv_src_info: torch.Tensor, recv_layout_range: torch.Tensor, num_local_experts: int, num_ranks: int, num_tokens: int):
+    int_mask = (2 ** 32) - 1
+    global_token_idxs = torch.full((num_local_experts, num_ranks * num_tokens),
+                                   -1,
+                                   dtype=torch.int,
+                                   device=recv_src_info.device)
+    for local_expert in range(num_local_experts):
+        for src_rank in range(num_ranks):
+            begin_idx_local, count_local = (recv_layout_range[local_expert][src_rank] >> 32).item(), (recv_layout_range[local_expert][src_rank] & int_mask).item()
+            for recv_idx in range(begin_idx_local, begin_idx_local + count_local):
+                global_token_idxs[local_expert, recv_idx] = recv_src_info[local_expert, recv_idx] + src_rank * num_tokens
+    return global_token_idxs
+
+
+def get_pair_token_idx(global_token_idxs_test: torch.Tensor, global_token_idxs_ref: torch.Tensor, local_expert: int, token_idx: int):
+    global_token_idxs_temp = global_token_idxs_test[local_expert, token_idx]
+    idx_arr = torch.nonzero(global_token_idxs_ref[local_expert, :] == global_token_idxs_temp, as_tuple=False)
+    assert idx_arr.numel() == 1, f'idx_arr.numel(): {idx_arr.numel()}'
+    return idx_arr.item(), global_token_idxs_temp
+
+
+def recover_swizzled_scales(scale, m, n):
+    rounded_m = ((m + 128 - 1) // 128) * 128
+    scale_n = n // BLOCK_SIZE
+    rounded_n = ((scale_n + 4 - 1) // 4) * 4
+    # Recover the swizzled scaling factor to linear layout
+    tmp = torch.reshape(scale, (1, rounded_m // 128, rounded_n // 4, 32, 4, 4))
+    tmp = torch.permute(tmp, (0, 1, 4, 3, 2, 5))
+    result = torch.reshape(tmp, (rounded_m, rounded_n)).to(torch.float32)
+    return result[:m, :scale_n]
+
+def recover_experts_swizzled_scales(scale, l, m, n):
+    recovered_tensor = torch.empty((l, m, n // 16), dtype=torch.float32, device=scale.device)
+    for i in range(l):
+        recovered_tensor[i] = recover_swizzled_scales(scale[i], m, n)
+    return recovered_tensor
+
 
 def quantize_bfloat16_to_nvfp4(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     assert x.dim() == 2 and x.size(1) % 64 == 0
@@ -101,7 +142,7 @@ def pack_8xnvfp4_to_int32(x: torch.Tensor) -> torch.Tensor:
     final = uint32_shift.sum(dim=-1).to(dtype=torch.uint32).view(dtype=torch.int32)
     return final
 
-def int32_to_8floats_lookup(tensor: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+def int32_to_8floats_lookup(tensor: torch.Tensor, table: torch.Tensor, msb_first: bool = True) -> torch.Tensor:
     """
     Decomposes each int32 in the input tensor into 8 4-bit values,
     and converts them into float values using a lookup table.
@@ -109,6 +150,7 @@ def int32_to_8floats_lookup(tensor: torch.Tensor, table: torch.Tensor) -> torch.
     Args:
         tensor: (int32 Tensor) Tensor of any shape, e.g., [B, N]
         table: (float Tensor) A 1D lookup table of length 16 that maps all 4-bit values to floats
+        msb_first: (bool) Whether the most significant 4 bytes should be put at the first element in the result list
 
     Returns:
         float32 Tensor: Merges the last two dimensions, so shape is [..., n*M], where n is the number of int32 and 8 per int32.
@@ -118,7 +160,10 @@ def int32_to_8floats_lookup(tensor: torch.Tensor, table: torch.Tensor) -> torch.
 
     result = []
     for i in range(8):
-        shift = (7 - i) * 4
+        if msb_first:
+            shift = (7 - i) * 4
+        else:
+            shift = i * 4
         idx = ((tensor >> shift) & 0xF).long()  # Extract 4-bit index [0, 15]
         val = table[idx].unsqueeze(-1)  # Lookup and preserve dimensions
         result.append(val)
@@ -128,6 +173,68 @@ def int32_to_8floats_lookup(tensor: torch.Tensor, table: torch.Tensor) -> torch.
     out = out.reshape(*out.shape[:-2], -1) if out.ndim > 2 else out
     return out
 
+
+def uint8_to_2floats_lookup(tensor: torch.Tensor, table: torch.Tensor, msb_first: bool = True) -> torch.Tensor:
+    """
+    Decomposes each uint8 in the input tensor into 2 4-bit values,
+    and converts them into float values using a lookup table.
+
+    Args:
+        tensor: (uint8 Tensor) Tensor of any shape, e.g., [B, M]
+        table: (float Tensor) A 1D lookup table of length 16 that maps all 4-bit values to floats
+        msb_first: (bool) Whether the most significant 4 bytes should be put at the first element in the result list
+
+    Returns:
+        float32 Tensor: Merges the last two dimensions, so shape is [..., n*M], where n is 2,
+        which isthe number of 4-bit values per uint8.
+    """
+    assert tensor.dtype == torch.uint8, "Input must be of uint8 type"
+
+    result = []
+    for i in range(2):
+        if msb_first:
+            shift = (1 - i) * 4
+        else:
+            shift = i * 4
+        idx = ((tensor >> shift) & 0xF).long()  # Extract 4-bit index [0, 15]
+        val = table[idx].unsqueeze(-1)  # Lookup and preserve dimensions
+        result.append(val)
+
+    out = torch.cat(result, dim=-1)  # Output shape: [..., 2]
+    # Merge the last two dimension
+    out = out.reshape(*out.shape[:-2], -1) if out.ndim > 1 else out
+    return out
+
+
+def low_latency_nvfp4_cast_back(x_nvfp4: torch.Tensor,
+                                x_scales: torch.Tensor,
+                                x_global_scale: torch.Tensor,
+                                use_ue8m0_for_sf: bool = False) -> torch.Tensor:
+    """Reference dequantizer for the swizzled tensors returned by low-latency NVFP4 dispatch."""
+    assert x_nvfp4.dtype == torch.uint8 and x_nvfp4.dim() == 3
+    assert x_scales.dim() == 6
+    assert x_scales.shape[0] == 32 and x_scales.shape[1] == 4 and x_scales.shape[3] == 4
+    assert x_global_scale.dtype == torch.float32 and x_global_scale.numel() == 1
+
+    _, _, rounded_m, _, rounded_k, num_local_experts = x_scales.shape
+    assert x_nvfp4.shape[2] == num_local_experts
+    if use_ue8m0_for_sf:
+        assert x_scales.dtype == torch.uint8
+        scales = (x_scales.to(torch.int32) << 23).view(torch.float32)
+    else:
+        assert x_scales.dtype == torch.float8_e4m3fn
+        scales = x_scales.to(torch.float32)
+
+    scales = scales.permute(5, 2, 4, 0, 1, 3)
+    scales = scales.permute(0, 1, 4, 3, 2, 5).reshape(num_local_experts, rounded_m * 128, rounded_k * 4)
+
+    nvfp4_table = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6],
+                               dtype=torch.float32,
+                               device=x_nvfp4.device)
+    packed = x_nvfp4.permute(2, 0, 1)
+    x_fp32 = uint8_to_2floats_lookup(packed, nvfp4_table, msb_first=False).to(torch.float32)
+    token_scales = scales.repeat_interleave(16, dim=-1)[:, :x_fp32.shape[1], :x_fp32.shape[2]]
+    return (x_fp32 * token_scales * x_global_scale.reciprocal()).to(torch.bfloat16).contiguous()
 
 def dequantize_nvfp4_back_to_bfloat16(x_nvfp4: torch.Tensor, x_scales: torch.Tensor, x_sf_scale: torch.Tensor, use_ue8m0_for_nvfp4_sf: bool = False):
     NVFP4_TABLE = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1.0, -1.5, -2, -3, -4, -6], dtype=torch.float32, device=x_nvfp4.device)   

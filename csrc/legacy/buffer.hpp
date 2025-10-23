@@ -1890,11 +1890,14 @@ public:
                          const torch::Tensor& topk_idx,
                          const std::optional<torch::Tensor>& cumulative_local_expert_recv_stats,
                          const std::optional<torch::Tensor>& dispatch_wait_recv_cost_stats,
+                         const std::optional<torch::Tensor>& x_global_scale,
                          int num_max_dispatch_tokens_per_rank,
                          int num_experts,
                          bool use_fp8,
                          bool round_scale,
                          bool use_ue8m0,
+                         bool use_nvfp4,
+                         bool use_ue8m0_for_sf,
                          bool async,
                          bool return_recv_hook) {
         EP_HOST_ASSERT(low_latency_mode);
@@ -1907,6 +1910,13 @@ public:
         EP_HOST_ASSERT(x.size(0) == topk_idx.size(0) and x.size(0) <= num_max_dispatch_tokens_per_rank);
         EP_HOST_ASSERT(topk_idx.scalar_type() == c10::CppTypeToScalarType<topk_idx_t>::value);
         EP_HOST_ASSERT(num_experts % num_ranks == 0);
+        EP_HOST_ASSERT(not(use_fp8 and use_nvfp4));
+        EP_HOST_ASSERT(not use_ue8m0_for_sf or use_nvfp4);
+        if (use_nvfp4) {
+            EP_HOST_ASSERT(x_global_scale.has_value());
+            EP_HOST_ASSERT(x_global_scale->is_cuda() and x_global_scale->is_contiguous());
+            EP_HOST_ASSERT(x_global_scale->scalar_type() == torch::kFloat32 and x_global_scale->numel() == 1);
+        }
 
         // Diagnosis tensors
         if (cumulative_local_expert_recv_stats.has_value()) {
@@ -1939,8 +1949,11 @@ public:
             stream_wait(launch_stream, compute_stream);
 
         // Allocate packed tensors
-        auto packed_recv_x = torch::empty({num_local_experts, num_ranks * num_max_dispatch_tokens_per_rank, hidden},
-                                          x.options().dtype(use_fp8 ? torch::kFloat8_e4m3fn : torch::kBFloat16));
+        auto packed_recv_x = torch::empty({num_local_experts,
+                                           num_ranks * num_max_dispatch_tokens_per_rank,
+                                           use_nvfp4 ? hidden / 2 : hidden},
+                                          x.options().dtype(use_nvfp4 ? torch::kUInt8
+                                                                     : (use_fp8 ? torch::kFloat8_e4m3fn : torch::kBFloat16)));
         auto packed_recv_src_info =
             torch::empty({num_local_experts, num_ranks * num_max_dispatch_tokens_per_rank}, torch::dtype(torch::kInt32).device(torch::kCUDA));
         auto packed_recv_layout_range = torch::empty({num_local_experts, num_ranks}, torch::dtype(torch::kInt64).device(torch::kCUDA));
@@ -1964,6 +1977,22 @@ public:
             }
             packed_recv_x_scales = torch::transpose(packed_recv_x_scales.value(), 1, 2);
             packed_recv_x_scales_ptr = packed_recv_x_scales->data_ptr();
+        } else if (use_nvfp4) {
+            constexpr int kScaleVectorSize = 16;
+            constexpr int kScaleElementsPerPack = 4;
+            const auto num_scale_tokens = num_ranks * num_max_dispatch_tokens_per_rank;
+            const auto rounded_m = ceil_div(num_scale_tokens, 128);
+            const auto rounded_k = ceil_div(hidden, kScaleVectorSize * kScaleElementsPerPack);
+            const auto scale_dtype = use_ue8m0_for_sf ? torch::kUInt8 : torch::kFloat8_e4m3fn;
+
+            // Physical layout: (local_experts, rounded_m, rounded_k, 32, 4, 4).
+            packed_recv_x_scales = torch::empty({num_local_experts, rounded_m, rounded_k, 32, 4, 4},
+                                                torch::dtype(scale_dtype).device(torch::kCUDA));
+            // Logical scale layout: (32, 4, rounded_m, 4, rounded_k, local_experts).
+            packed_recv_x_scales = packed_recv_x_scales->permute({3, 4, 1, 5, 2, 0});
+            // Physical data is expert-major; expose the GEMM-friendly logical layout (m, k / 2, local_experts).
+            packed_recv_x = packed_recv_x.permute({1, 2, 0});
+            packed_recv_x_scales_ptr = packed_recv_x_scales->data_ptr();
         }
 
         // Kernel launch
@@ -1978,6 +2007,7 @@ public:
                 mask_buffer_ptr,
                 cumulative_local_expert_recv_stats.has_value() ? cumulative_local_expert_recv_stats->data_ptr<int>() : nullptr,
                 dispatch_wait_recv_cost_stats.has_value() ? dispatch_wait_recv_cost_stats->data_ptr<int64_t>() : nullptr,
+                x_global_scale.has_value() ? x_global_scale->data_ptr<float>() : nullptr,
                 buffer.dispatch_rdma_recv_data_buffer,
                 buffer.dispatch_rdma_recv_count_buffer,
                 buffer.dispatch_rdma_send_buffer,
@@ -1995,6 +2025,8 @@ public:
                 use_fp8,
                 round_scale,
                 use_ue8m0,
+                use_nvfp4,
+                use_ue8m0_for_sf,
                 workspace,
                 num_device_sms,
                 launch_stream,

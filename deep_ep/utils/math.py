@@ -56,6 +56,42 @@ def per_token_cast_back(x_fp8: torch.Tensor, x_scales: torch.Tensor) -> torch.Te
     return (x_fp32_padded * x_scales).view(x_fp8_padded.shape).to(torch.bfloat16)[:, :n].contiguous()
 
 
+def low_latency_nvfp4_cast_back(x_nvfp4: torch.Tensor,
+                                x_scales: torch.Tensor,
+                                x_global_scale: torch.Tensor,
+                                use_ue8m0_for_sf: bool = False) -> torch.Tensor:
+    """Reference dequantizer for the swizzled tensors returned by low-latency NVFP4 dispatch."""
+    assert x_nvfp4.dtype == torch.uint8 and x_nvfp4.dim() == 3
+    assert x_scales.dim() == 6
+    assert x_scales.shape[0] == 32 and x_scales.shape[1] == 4 and x_scales.shape[3] == 4
+    assert x_global_scale.dtype == torch.float32 and x_global_scale.numel() == 1
+
+    _, _, rounded_m, _, rounded_k, num_local_experts = x_scales.shape
+    assert x_nvfp4.shape[2] == num_local_experts
+
+    if use_ue8m0_for_sf:
+        assert x_scales.dtype == torch.uint8
+        scales = (x_scales.to(torch.int32) << 23).view(torch.float32)
+    else:
+        assert x_scales.dtype == torch.float8_e4m3fn
+        scales = x_scales.to(torch.float32)
+
+    # Convert the GEMM-facing logical scale layout back to physical order, then unswizzle it into
+    # expert-major [expert, token, hidden / 16] order.
+    scales = scales.permute(5, 2, 4, 0, 1, 3)
+    scales = scales.permute(0, 1, 4, 3, 2, 5).reshape(num_local_experts, rounded_m * 128, rounded_k * 4)
+
+    nvfp4_table = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6],
+                               dtype=torch.float32,
+                               device=x_nvfp4.device)
+    packed = x_nvfp4.permute(2, 0, 1)
+    low = nvfp4_table[(packed & 0xF).long()]
+    high = nvfp4_table[((packed >> 4) & 0xF).long()]
+    x_fp32 = torch.stack((low, high), dim=-1).reshape(num_local_experts, packed.shape[1], -1)
+    token_scales = scales.repeat_interleave(16, dim=-1)[:, :x_fp32.shape[1], :x_fp32.shape[2]]
+    return (x_fp32 * token_scales * x_global_scale.reciprocal()).to(torch.bfloat16).contiguous()
+
+
 def pack_8xnvfp4_to_int32(x: torch.Tensor) -> torch.Tensor:
     num_tokens, hidden = x.shape
     nvfp4_table = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=torch.float32, device=x.device)

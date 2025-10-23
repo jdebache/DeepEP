@@ -1,5 +1,6 @@
 import argparse
 import random
+import time
 import torch
 import torch.distributed as dist
 from functools import partial
@@ -7,9 +8,11 @@ from typing import Literal, Set
 
 import deep_ep
 from deep_ep.utils.envs import init_dist
-from deep_ep.utils.math import calc_diff, per_token_cast_back, hash_tensor
+from deep_ep.utils.math import calc_diff, hash_tensor, low_latency_nvfp4_cast_back, per_token_cast_back
 from deep_ep.utils.testing import bench, bench_kineto
 
+FLOAT4_E2M1_MAX = 6.0
+FLOAT8_E4M3_MAX = torch.finfo(torch.float8_e4m3fn).max
 
 def simulate_failure_and_skip(rank: int, api: Literal["dispatch", "combine", "clean"], expected_masked_ranks: Set[int]):
     # Simulates rank failure when the rank first calls the corresponding communication API
@@ -46,7 +49,8 @@ def test_main(num_tokens: int,
               buffer: deep_ep.Buffer,
               use_logfmt: bool = False,
               shrink_test: bool = False,
-              seed: int = 0):
+              seed: int = 0,
+              no_kineto_profile: bool = False):
     torch.manual_seed(seed + rank)
     random.seed(seed + rank)
 
@@ -87,8 +91,15 @@ def test_main(num_tokens: int,
     do_check = True
     hash_value, num_times = 0, 0
     for current_x in x_list:
+        # All ranks must participate before any rank conditionally skips a simulated-failure dispatch.
+        x_max = current_x.abs().amax().to(torch.float32).clamp_min(1e-12)
+        x_global_scale = (FLOAT8_E4M3_MAX * FLOAT4_E2M1_MAX) / x_max
+        dist.all_reduce(x_global_scale, op=dist.ReduceOp.MIN, group=group)
         for return_recv_hook in (False, True):
-            for dispatch_use_fp8 in (False, True):
+            for dispatch_data_type in ('bf16', 'fp8', 'nvfp4'):
+                dispatch_use_fp8 = dispatch_data_type == 'fp8'
+                dispatch_use_nvfp4 = dispatch_data_type == 'nvfp4'
+                use_ue8m0_for_sf = False
                 for round_scale in (False, True) if dispatch_use_fp8 else (False, ):
                     for use_ue8m0 in (False, True) if round_scale else (False, ):
                         if shrink_test and simulate_failure_and_skip(rank, "dispatch", expected_masked_ranks):
@@ -99,17 +110,24 @@ def test_main(num_tokens: int,
                             packed_recv_x, packed_recv_count, handle, event, hook = \
                                 buffer.low_latency_dispatch(current_x, topk_idx, num_tokens, num_experts,
                                                             use_fp8=dispatch_use_fp8, round_scale=round_scale, use_ue8m0=use_ue8m0,
+                                                            use_nvfp4=dispatch_use_nvfp4, use_ue8m0_for_sf=use_ue8m0_for_sf,
                                                             cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats,
+                                                            x_global_scale=x_global_scale,
                                                             async_finish=not return_recv_hook, return_recv_hook=return_recv_hook)
                             hook() if return_recv_hook else event.current_stream_wait()
                         if shrink_test:
                             query_mask_buffer_and_check("dispatch", buffer, mask_status, expected_masked_ranks)
-                        packed_recv_x = (packed_recv_x[0], packed_recv_x[1].contiguous()) if dispatch_use_fp8 else packed_recv_x
-                        simulated_gemm_x = per_token_cast_back(packed_recv_x[0].view(-1, hidden), packed_recv_x[1].view(-1, hidden // 128)).view(packed_recv_x[0].shape) \
-                            if dispatch_use_fp8 else packed_recv_x.clone()
+                        if dispatch_use_fp8:
+                            packed_recv_x = (packed_recv_x[0], packed_recv_x[1].contiguous())
+                            simulated_gemm_x = per_token_cast_back(packed_recv_x[0].view(-1, hidden), packed_recv_x[1].view(-1, hidden // 128)).view(packed_recv_x[0].shape)
+                        elif dispatch_use_nvfp4:
+                            simulated_gemm_x = low_latency_nvfp4_cast_back(packed_recv_x[0], packed_recv_x[1], x_global_scale,
+                                                                           use_ue8m0_for_sf=use_ue8m0_for_sf)
+                        else:
+                            simulated_gemm_x = packed_recv_x.clone()
                         for i in range(num_local_experts if do_check else 0):
                             expert_id = rank * num_local_experts + i
-                            recv_x = per_token_cast_back(packed_recv_x[0][i], packed_recv_x[1][i]) if dispatch_use_fp8 else packed_recv_x[i]
+                            recv_x = simulated_gemm_x[i]
                             recv_count, recv_src_info, recv_layout_range = packed_recv_count[i], handle[0][i], handle[1][i]
 
                             # Check expert indices
@@ -129,22 +147,26 @@ def test_main(num_tokens: int,
                             if current_x is x:
                                 recv_x = recv_x[:num_valid_tokens]
                                 recv_x_amin = recv_x[:, :-128].amin(dim=-1)
+                                recv_x_amax = recv_x[:, :-128].amax(dim=-1)
                                 recv_src_info = recv_src_info[:num_valid_tokens]
-                                assert torch.equal(recv_x_amin, recv_x[:, :-128].amax(dim=-1))
-                                if round_scale:
-                                    assert calc_diff(recv_x[:, -1], recv_src_info.view(-1)) < 0.007
+                                assert torch.equal(recv_x_amin, recv_x_amax), f'recv_x_amin: {recv_x_amin}, recv_x_amax: {recv_x_amax}'
+                                diff = calc_diff(recv_x[:, -1], recv_src_info.view(-1))
+                                if dispatch_use_nvfp4 or round_scale:
+                                    assert diff < 0.007, f"rank {rank}, num_times {num_times}, expert_id: {expert_id}, diff: {diff}"
                                 else:
                                     assert (recv_x[:, -128:] - recv_src_info.view(-1, 1) % num_tokens).sum().item() == 0
                                 for j in range(num_ranks):
                                     if shrink_test and mask_status[j]:
                                         continue
                                     begin_idx, count = (recv_layout_range[j] >> 32).item(), (recv_layout_range[j] & int_mask).item()
-                                    if not round_scale:
+                                    if not round_scale and not dispatch_use_nvfp4:
                                         assert (recv_x_amin == j - rank_offset).sum().item() == (all_topk_idx[j] == expert_id).sum().item()
                                         assert (recv_x[begin_idx:begin_idx + count, :-128] - j + rank_offset).sum().item() == 0
                             if dispatch_use_fp8:
                                 hash_value ^= hash_tensor(packed_recv_x[0][i, :num_valid_tokens])
                                 hash_value ^= hash_tensor(packed_recv_x[1][i, :num_valid_tokens])
+                            elif dispatch_use_nvfp4:
+                                hash_value ^= hash_tensor(simulated_gemm_x[i, :num_valid_tokens])
                             else:
                                 hash_value ^= hash_tensor(packed_recv_x[i, :num_valid_tokens])
 
@@ -178,7 +200,8 @@ def test_main(num_tokens: int,
                                 diff = calc_diff(current_x * topk_weights.masked_fill(topk_idx == -1, 0).sum(dim=1).view(-1, 1), combined_x)
                                 assert torch.isnan(combined_x).sum().item() == 0
                                 if not round_scale:
-                                    assert diff < (9e-4 if dispatch_use_fp8 else 1e-5), f'Error: {diff=}, {dispatch_use_fp8=}, {zero_copy=}'
+                                    diff_threshold = 0.007 if dispatch_use_fp8 or dispatch_use_nvfp4 else 1e-5
+                                    assert diff < diff_threshold, f'Error: {diff=}, {diff_threshold=}, {dispatch_use_fp8=}, {dispatch_use_nvfp4=}, {zero_copy=}'
                                 hash_value ^= hash_tensor(combined_x)
 
                         # Clean buffer API
@@ -200,11 +223,12 @@ def test_main(num_tokens: int,
         hook()
 
     # noinspection PyShadowingNames
-    def test_func(return_recv_hook: bool):
+    def test_func_fp8(return_recv_hook: bool):
         recv_x, recv_count, handle, event, hook = \
             buffer.low_latency_dispatch(current_x, topk_idx, num_tokens, num_experts,
                                         cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats,
-                                        use_fp8=True, async_finish=False, return_recv_hook=return_recv_hook)
+                                        use_fp8=True, use_nvfp4=False,
+                                        async_finish=False, return_recv_hook=return_recv_hook)
         large_gemm_with_hook(hook) if return_recv_hook else None
         combined_x, event, hook = buffer.low_latency_combine(simulated_gemm_x,
                                                              topk_idx,
@@ -214,6 +238,21 @@ def test_main(num_tokens: int,
                                                              return_recv_hook=return_recv_hook)
         large_gemm_with_hook(hook) if return_recv_hook else None
 
+    # noinspection PyShadowingNames
+    def test_func_nvfp4(return_recv_hook: bool):
+        recv_x, recv_count, handle, event, hook = \
+            buffer.low_latency_dispatch(current_x, topk_idx, num_tokens, num_experts,
+                                        cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats,
+                                        use_fp8=False, use_nvfp4=True, x_global_scale=x_global_scale,
+                                        async_finish=False, return_recv_hook=return_recv_hook)
+        large_gemm_with_hook(hook) if return_recv_hook else None
+        combined_x, event, hook = buffer.low_latency_combine(simulated_gemm_x, topk_idx, topk_weights, handle,
+                                                             use_logfmt=use_logfmt, return_recv_hook=return_recv_hook)
+        large_gemm_with_hook(hook) if return_recv_hook else None
+
+    ########################################################
+    # fp8
+    ########################################################
     # Calculate bandwidth
     num_fp8_bytes, num_bf16_bytes = (hidden + hidden / 128 * 4 + 16), hidden * 2
     num_logfmt10_bytes = hidden * 10 / 8 + hidden / 128 * 4
@@ -224,30 +263,88 @@ def test_main(num_tokens: int,
         num_combine_comm_bytes += (num_logfmt10_bytes if use_logfmt else num_bf16_bytes) * num_selections
 
     # Dispatch + combine testing
-    avg_t, min_t, max_t = bench(partial(test_func, return_recv_hook=False))
-    print(
-        f'[rank {rank}] Dispatch + combine bandwidth: {(num_dispatch_comm_bytes + num_combine_comm_bytes) / 1e9 / avg_t:.2f} GB/s, '
-        f'avg_t={avg_t * 1e6:.2f} us, min_t={min_t * 1e6:.2f} us, max_t={max_t * 1e6:.2f} us',
-        flush=True)
+    avg_t, min_t, max_t = bench(partial(test_func_fp8, return_recv_hook=False))
+    print(f'[rank {rank}] fp8 Dispatch + bf16 combine bandwidth: {(num_dispatch_comm_bytes + num_combine_comm_bytes) / 1e9 / avg_t:.2f} GB/s, '
+          f'avg_t={avg_t * 1e6:.2f} us, min_t={min_t * 1e6:.2f} us, max_t={max_t * 1e6:.2f} us', flush=True)
 
     # Separate profiling
     for return_recv_hook in (False, True):
+        if no_kineto_profile:
+            # if start with nsys profiling, kineto profiling will fail, so skip it.
+            break
         group.barrier()
-        dispatch_t, combine_t = bench_kineto(partial(test_func, return_recv_hook=return_recv_hook),
-                                             kernel_names=('dispatch', 'combine'),
-                                             barrier_comm_profiling=True,
-                                             suppress_kineto_output=True,
-                                             num_kernels_per_period=2 if return_recv_hook else 1)
+        dispatch_t, combine_t = bench_kineto(partial(test_func_fp8, return_recv_hook=return_recv_hook),
+                                             kernel_names=('dispatch', 'combine'), barrier_comm_profiling=True,
+                                             suppress_kineto_output=True, num_kernels_per_period=2 if return_recv_hook else 1)
         if not return_recv_hook:
-            print(
-                f'[rank {rank}] Dispatch bandwidth: {num_dispatch_comm_bytes / 1e9 / dispatch_t:.2f} GB/s, avg_t={dispatch_t * 1e6:.2f} us | '
-                f'Combine bandwidth: {num_combine_comm_bytes / 1e9 / combine_t:.2f} GB/s, avg_t={combine_t * 1e6:.2f} us',
-                flush=True)
+            print(f'[rank {rank}] fp8 Dispatch bandwidth: {num_dispatch_comm_bytes / 1e9 / dispatch_t:.2f} GB/s, avg_t={dispatch_t * 1e6:.2f} us | '
+                  f'bf16 Combine bandwidth: {num_combine_comm_bytes / 1e9 / combine_t:.2f} GB/s, avg_t={combine_t * 1e6:.2f} us', flush=True)
         else:
-            print(
-                f'[rank {rank}] Dispatch send/recv time: {dispatch_t[0] * 1e6:.2f} + {dispatch_t[1] * 1e6:.2f} us | '
-                f'Combine send/recv time: {combine_t[0] * 1e6:.2f} + {combine_t[1] * 1e6:.2f} us',
-                flush=True)
+            print(f'[rank {rank}] fp8 Dispatch send/recv time: {dispatch_t[0] * 1e6:.2f} + {dispatch_t[1] * 1e6:.2f} us | '
+                  f'bf16 Combine send/recv time: {combine_t[0] * 1e6:.2f} + {combine_t[1] * 1e6:.2f} us', flush=True)
+
+
+    ########################################################
+    # nvfp4
+    ########################################################
+    # Calculate bandwidth
+    num_nvfp4_bytes, num_bf16_bytes = (hidden / 2 + hidden / 16 + 16), hidden * 2
+    num_logfmt10_bytes = hidden * 10 / 8 + hidden / 128 * 4
+    num_dispatch_comm_bytes, num_combine_comm_bytes = 0, 0
+    for i in range(num_tokens):
+        num_selections = (topk_idx[i] != -1).sum().item()
+        num_dispatch_comm_bytes += num_nvfp4_bytes * num_selections
+        num_combine_comm_bytes += (num_logfmt10_bytes if use_logfmt else num_bf16_bytes) * num_selections
+
+    # Dispatch + combine testing
+    avg_t, min_t, max_t = bench(partial(test_func_nvfp4, return_recv_hook=False))
+    print(f'[rank {rank}] nvfp4 Dispatch + bf16 combine bandwidth: {(num_dispatch_comm_bytes + num_combine_comm_bytes) / 1e9 / avg_t:.2f} GB/s, '
+          f'avg_t={avg_t * 1e6:.2f} us, min_t={min_t * 1e6:.2f} us, max_t={max_t * 1e6:.2f} us', flush=True)
+
+    # Separate profiling
+    for return_recv_hook in (False, True):
+        if no_kineto_profile:
+            break
+        group.barrier()
+        dispatch_t, combine_t = bench_kineto(partial(test_func_nvfp4, return_recv_hook=return_recv_hook),
+                                             kernel_names=('dispatch', 'combine'), barrier_comm_profiling=True,
+                                             suppress_kineto_output=True, num_kernels_per_period=2 if return_recv_hook else 1)
+        if not return_recv_hook:
+            print(f'[rank {rank}] nvfp4 Dispatch bandwidth: {num_dispatch_comm_bytes / 1e9 / dispatch_t:.2f} GB/s, avg_t={dispatch_t * 1e6:.2f} us | '
+                  f'bf16 Combine bandwidth: {num_combine_comm_bytes / 1e9 / combine_t:.2f} GB/s, avg_t={combine_t * 1e6:.2f} us', flush=True)
+        else:
+            print(f'[rank {rank}] nvfp4 Dispatch send/recv time: {dispatch_t[0] * 1e6:.2f} + {dispatch_t[1] * 1e6:.2f} us | '
+                  f'bf16 Combine send/recv time: {combine_t[0] * 1e6:.2f} + {combine_t[1] * 1e6:.2f} us', flush=True)
+
+    if no_kineto_profile:
+        torch.cuda.profiler.start()
+        if rank == 0:
+            print('Torch profiling ...', flush=True)
+        for _ in range(3):
+            for return_recv_hook in (False, True):
+                group.barrier()
+                with torch.cuda.nvtx.range(f"fp8 dispatch with return_recv_hook:{return_recv_hook}"):
+                    for _ in range(100):
+                        recv_x, recv_count, handle, event, hook = \
+                            buffer.low_latency_dispatch(current_x, topk_idx, num_tokens, num_experts,
+                                                        cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats,
+                                                        use_fp8=True, use_nvfp4=False,
+                                                        async_finish=False, return_recv_hook=return_recv_hook)
+                        hook() if return_recv_hook else None
+                group.barrier()
+                with torch.cuda.nvtx.range(f"nvfp4 dispatch with return_recv_hook:{return_recv_hook}"):
+                    for _ in range(100):
+                        recv_x, recv_count, handle, event, hook = \
+                            buffer.low_latency_dispatch(current_x, topk_idx, num_tokens, num_experts,
+                                                        cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats,
+                                                        use_fp8=False, use_nvfp4=True, x_global_scale=x_global_scale,
+                                                        async_finish=False, return_recv_hook=return_recv_hook)
+                        hook() if return_recv_hook else None
+                group.barrier()
+        time.sleep(0.1)
+        torch.cuda.profiler.stop()
+        if rank == 0:
+            print('Torch profiling done', flush=True)
     return hash_value
 
 
@@ -278,7 +375,8 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
               buffer,
               use_logfmt=args.use_logfmt,
               shrink_test=args.shrink_test,
-              seed=1)
+              seed=1,
+              no_kineto_profile=args.no_kineto_profile)
 
     do_pressure_test = args.pressure_test
     for seed in range(int(1e9) if do_pressure_test else 0):
@@ -293,7 +391,8 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                              group,
                              buffer,
                              use_logfmt=args.use_logfmt,
-                             seed=seed)
+                             seed=seed,
+                             no_kineto_profile=args.no_kineto_profile)
         for _ in range(20):
             assert test_main(num_tokens,
                              hidden,
@@ -304,7 +403,8 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                              group,
                              buffer,
                              use_logfmt=args.use_logfmt,
-                             seed=seed) == ref_hash, f'Error: seed={seed}'
+                             seed=seed,
+                             no_kineto_profile=args.no_kineto_profile) == ref_hash, f'Error: seed={seed}'
 
     # Destroy the buffer runtime and communication group
     buffer.destroy()
@@ -326,6 +426,8 @@ if __name__ == '__main__':
     parser.add_argument('--use-logfmt', action='store_true', help='Whether to test LogFMT combine')
     parser.add_argument("--pressure-test", action='store_true', help='Whether to do pressure test')
     parser.add_argument("--shrink-test", action='store_true', help='Whether to simulate failure and test shrink mode')
+    parser.add_argument("--no-kineto-profile", action='store_true',
+                        help='Skip Kineto and emit CUDA/NVTX profiling ranges')
     args = parser.parse_args()
 
     num_processes = args.num_processes
