@@ -759,7 +759,8 @@ class Buffer:
     def low_latency_combine(self, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor,
                             handle: tuple, use_logfmt: bool = False, zero_copy: bool = False, async_finish: bool = False,
                             return_recv_hook: bool = False, out: Optional[torch.Tensor] = None,
-                            combine_wait_recv_cost_stats: Optional[torch.Tensor] = None) -> \
+                            combine_wait_recv_cost_stats: Optional[torch.Tensor] = None,
+                            overlap: bool = False, src_signals: Optional[torch.Tensor] = None, src_signal_expect_value: int = 0) -> \
             Tuple[torch.Tensor, EventOverlap, Callable]:
         """
         A low-latency implementation for combining tokens (reduce **with weights**) with IBGDA.
@@ -788,6 +789,11 @@ class Buffer:
             combine_wait_recv_cost_stats: a cumulative time spent waiting to receive each token tensor for statistics,
                 which should have shape `[num_ranks, num_ranks]` and be typed as `torch.int64`.
                 This is useful for detecting and precisely localizing slow anomalies.
+            overlap: whether to use the fine-grained overlappable combine implementation.
+            src_signals: an optional device tensor containing one `torch.uint32` readiness signal per local expert.
+                When provided with `overlap=True`, sending for each local expert waits until its signal equals
+                `src_signal_expect_value`.
+            src_signal_expect_value: the value each source readiness signal must reach before sending starts.
 
         Returns:
             combined_x: the reduced token tensor, with shape `[num_combined_tokens, hidden]` and type `torch.bfloat16`.
@@ -799,9 +805,13 @@ class Buffer:
         src_info, layout_range, num_max_dispatch_tokens_per_rank, hidden, num_experts = handle
         assert self.nvshmem_qp_depth >= (num_max_dispatch_tokens_per_rank + 1) * 2
         combined_x, event, hook = self.runtime.low_latency_combine(x, topk_idx, topk_weights, src_info, layout_range,
-                                                                   combine_wait_recv_cost_stats, num_max_dispatch_tokens_per_rank,
-                                                                   num_experts, use_logfmt, zero_copy, async_finish, return_recv_hook, out)
-        tensors_to_record = (x, topk_idx, topk_weights, src_info, layout_range, combined_x)
+                                                                   combine_wait_recv_cost_stats,
+                                                                   num_max_dispatch_tokens_per_rank, num_experts,
+                                                                   use_logfmt, zero_copy, async_finish, return_recv_hook,
+                                                                   out,
+                                                                   overlap, src_signals, src_signal_expect_value)
+        tensors_to_record = (x, topk_idx, topk_weights, src_info, layout_range, combined_x,
+                             combine_wait_recv_cost_stats, src_signals)
         return combined_x, EventOverlap(event, tensors_to_record if async_finish else None), hook
 
     def low_latency_update_mask_buffer(self, rank_to_mask: int, mask: bool = False):

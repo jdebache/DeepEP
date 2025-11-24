@@ -2066,7 +2066,10 @@ public:
         bool zero_copy,
         bool async,
         bool return_recv_hook,
-        const std::optional<torch::Tensor>& out = std::nullopt) {
+        const std::optional<torch::Tensor>& out = std::nullopt,
+        bool overlap = false,
+        const std::optional<torch::Tensor>& src_signals = std::nullopt,
+        uint32_t src_signal_expect_value = 0) {
         EP_HOST_ASSERT(low_latency_mode);
 
         // Tensor checks
@@ -2085,6 +2088,13 @@ public:
         EP_HOST_ASSERT(layout_range.dim() == 2 and layout_range.is_contiguous());
         EP_HOST_ASSERT(layout_range.scalar_type() == torch::kInt64);
         EP_HOST_ASSERT(layout_range.size(0) == num_experts / num_ranks and layout_range.size(1) == num_ranks);
+
+        if (src_signals.has_value()) {
+            EP_HOST_ASSERT(overlap and "Source signals are only valid when overlap is enabled");
+            EP_HOST_ASSERT(src_signals->is_cuda() and src_signals->is_contiguous() and src_signals->dim() == 1);
+            EP_HOST_ASSERT(src_signals->scalar_type() == c10::CppTypeToScalarType<uint32_t>::value);
+            EP_HOST_ASSERT(src_signals->numel() >= num_experts / num_ranks);
+        }
 
         if (combine_wait_recv_cost_stats.has_value()) {
             EP_HOST_ASSERT(combine_wait_recv_cost_stats->scalar_type() == torch::kInt64);
@@ -2149,7 +2159,10 @@ public:
                                   num_device_sms,
                                   launch_stream,
                                   phases,
-                                  zero_copy);
+                                  zero_copy,
+                                  overlap,
+                                  src_signals.has_value() ? src_signals->data_ptr<uint32_t>() : nullptr,
+                                  src_signal_expect_value);
         };
         launcher(return_recv_hook ? LEGACY_LOW_LATENCY_SEND_PHASE : (LEGACY_LOW_LATENCY_SEND_PHASE | LEGACY_LOW_LATENCY_RECV_PHASE));
 
