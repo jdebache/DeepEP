@@ -21,6 +21,13 @@ find_pkgs = importlib.util.module_from_spec(find_pkgs_spec)
 find_pkgs_spec.loader.exec_module(find_pkgs)
 
 
+def collect_package_files(package: str, relative_dir: str):
+    base_path = Path(package) / relative_dir
+    if not base_path.exists():
+        return []
+    return [str(path.relative_to(package)) for path in base_path.rglob('*') if path.is_file()]
+
+
 # Wheel specific: NVIDIA pip wheels (nvidia-nvshmem-cu12, nvidia-nccl-cu12)
 # only ship the SO name of the host library, e.g. `libnvshmem_host.so.3`,
 # without the unversioned `libnvshmem_host.so` symlink. So `-l:libnvshmem_host.so`
@@ -140,6 +147,7 @@ def get_extension_hybrid_ep_cpp():
     libraries = ["cuda", "nvtx3interop"]
     extra_objects = []
     runtime_library_dirs = []
+    extra_link_args = []
 
     # Add dependency for jit
     compile_args["nvcc"].append(f'-DSM_ARCH="{os.environ["TORCH_CUDA_ARCH_LIST"]}"')
@@ -156,6 +164,7 @@ def get_extension_hybrid_ep_cpp():
         nccl_dir = os.path.join(current_dir, "third-party/nccl")
         compile_args["nvcc"].append("-DHYBRID_EP_BUILD_MULTINODE_ENABLE")
         compile_args["nvcc"].append(f"-DRDMA_CORE_HOME=\"{rdma_core_dir}\"")
+        extra_link_args.append(f"-l:libnvidia-ml.so.1")
 
         subprocess.run(["git", "submodule", "update", "--init", "--recursive"], cwd=current_dir)
         # Generate the inter-node dependency to the python package for JIT compilation
@@ -202,6 +211,7 @@ def get_extension_hybrid_ep_cpp():
     print(f' > Includes: {include_dirs}')
     print(f' > Libraries: {libraries}')
     print(f' > Library dirs: {library_dirs}')
+    print(f' > Extra link args: {extra_link_args}')
     print(f' > Compilation flags: {compile_args}')
     print(f' > Extra objects: {extra_objects}')
     print(f' > Runtime library dirs: {runtime_library_dirs}')
@@ -217,6 +227,7 @@ def get_extension_hybrid_ep_cpp():
         extra_compile_args=compile_args,
         extra_objects=extra_objects,
         runtime_library_dirs=runtime_library_dirs,
+        extra_link_args=extra_link_args,
     )
 
     return extension_hybrid_ep_cpp
@@ -335,12 +346,6 @@ if __name__ == '__main__':
         name='deep_ep',
         version=get_package_version(),
         packages=setuptools.find_packages(include=['deep_ep', 'deep_ep.*']),
-        package_data={
-            'deep_ep': [
-                'include/deep_ep/**/*',
-                'backend/*',
-            ]
-        },
         ext_modules=[
             CUDAExtension(name='deep_ep._C',
                           include_dirs=include_dirs,
@@ -353,6 +358,12 @@ if __name__ == '__main__':
         cmdclass={
             'build_ext': BuildExtension,
             'build_py': CustomBuildPy
+        },
+        package_data={
+            'deep_ep': [
+                'include/deep_ep/**/*',
+                *collect_package_files('deep_ep', 'backend'),
+            ]
         },
         include_package_data=True
     )
