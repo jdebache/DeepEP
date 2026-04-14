@@ -673,8 +673,12 @@ class Buffer:
                              use_fp8: bool = True, round_scale: bool = False, use_ue8m0: bool = False,
                              async_finish: bool = False, return_recv_hook: bool = False,
                              x_global_scale: Optional[torch.Tensor] = None,
-                             use_nvfp4: bool = False, use_ue8m0_for_sf: bool = False) -> \
-            Tuple[Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]], torch.Tensor, Tuple, EventOverlap, Callable]:
+                             use_nvfp4: bool = False, use_ue8m0_for_sf: bool = False,
+                             topk_weights: Optional[torch.Tensor] = None) -> Union[
+            Tuple[Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]], torch.Tensor,
+                  Tuple, EventOverlap, Callable],
+            Tuple[Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]], torch.Tensor,
+                  torch.Tensor, torch.Tensor, Tuple, EventOverlap, Callable]]:
         """
         A low-latency implementation for dispatching with IBGDA.
         This kernel requires all the ranks (no matter intranode or internode) should be visible via RDMA
@@ -706,6 +710,8 @@ class Buffer:
                 quantization. This argument is required when `use_nvfp4=True`.
             use_nvfp4: whether to enable NVFP4 casting, with this, the received data will be a tuple of NVFP4 tensor and scaling factors.
             use_ue8m0_for_sf: whether use UE8M0 as NVFP4 scaling factor format (available only with `use_nvfp4=True`).
+            topk_weights: an optional `torch.float32` tensor shaped as `[num_tokens, num_topk]`. When provided, its
+                selected weights are dispatched with the tokens and returned together with each token's source rank.
 
         Returns:
             recv_x: a tensor or tuple with received tokens for each expert.
@@ -728,15 +734,24 @@ class Buffer:
                 as we do not synchronize CPU received count with GPU (also not incompatible with CUDA graph if synced).
             recv_count: a tensor shaped `[num_local_experts]` with type `torch.int`, indicating how many tokens each
                 expert receives. As mentioned before, not all tokens are valid in `recv_x`.
+            recv_topk_weights: (Only returned if `topk_weights` was provided) tensor shaped
+                `[num_local_experts, num_max_dispatch_tokens_per_rank * num_ranks]` with type `torch.float32`,
+                containing the received topk weights for each token.
+            recv_rank_info: (Only returned if `topk_weights` was provided) tensor shaped
+                `[num_local_experts, num_max_dispatch_tokens_per_rank * num_ranks]` with type `torch.int32`,
+                containing the source rank for each received token.
             handle: the communication handle to be used in the `low_latency_combine` function.
             event: the event after executing the kernel (valid only if `async_finish` is set).
             hook: the receiving hook function (valid only if `return_recv_hook` is set).
+
+            Note: Returns 5 elements when `topk_weights=None`, 7 elements when `topk_weights` is provided.
         """
         check_torch_deterministic()
 
         assert self.nvshmem_qp_depth >= (num_max_dispatch_tokens_per_rank + 1) * 2
-        packed_recv_x, packed_recv_x_scales, packed_recv_count, packed_recv_src_info, packed_recv_layout_range, event, hook = \
+        packed_recv_x, packed_recv_x_scales, packed_recv_count, packed_recv_src_info, packed_recv_layout_range, packed_recv_topk_weights, packed_recv_rank_info, event, hook = \
             self.runtime.low_latency_dispatch(x, topk_idx,
+                                              topk_weights,
                                               cumulative_local_expert_recv_stats,
                                               dispatch_wait_recv_cost_stats,
                                               x_global_scale,
@@ -745,15 +760,22 @@ class Buffer:
                                               use_nvfp4, use_ue8m0_for_sf,
                                               async_finish, return_recv_hook)
         handle = (packed_recv_src_info, packed_recv_layout_range, num_max_dispatch_tokens_per_rank, x.size(1), num_experts)
-        tensors_to_record = (x, topk_idx,
+        tensors_to_record = (x, topk_idx, topk_weights,
                              packed_recv_x, packed_recv_x_scales, packed_recv_count,
                              packed_recv_src_info, packed_recv_layout_range,
+                             packed_recv_topk_weights, packed_recv_rank_info,
                              cumulative_local_expert_recv_stats,
                              dispatch_wait_recv_cost_stats, x_global_scale)
         if use_fp8 or use_nvfp4:
             packed_recv_x = (packed_recv_x, packed_recv_x_scales)
-        return packed_recv_x, packed_recv_count, handle, \
-            EventOverlap(event, tensors_to_record if async_finish else None), hook
+
+        # Return format depends on whether topk_weights was provided (backward compatibility)
+        if topk_weights is not None:
+            return packed_recv_x, packed_recv_count, packed_recv_topk_weights, packed_recv_rank_info, handle, \
+                EventOverlap(event, tensors_to_record if async_finish else None), hook
+        else:
+            return packed_recv_x, packed_recv_count, handle, \
+                EventOverlap(event, tensors_to_record if async_finish else None), hook
 
     # noinspection PyTypeChecker
     def low_latency_combine(self, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor,

@@ -1884,10 +1884,13 @@ public:
                torch::Tensor,
                torch::Tensor,
                torch::Tensor,
+               std::optional<torch::Tensor>,
+               std::optional<torch::Tensor>,
                std::optional<EventHandle>,
                std::optional<std::function<void()>>>
     low_latency_dispatch(const torch::Tensor& x,
                          const torch::Tensor& topk_idx,
+                         const std::optional<torch::Tensor>& topk_weights,
                          const std::optional<torch::Tensor>& cumulative_local_expert_recv_stats,
                          const std::optional<torch::Tensor>& dispatch_wait_recv_cost_stats,
                          const std::optional<torch::Tensor>& x_global_scale,
@@ -1909,6 +1912,11 @@ public:
         EP_HOST_ASSERT(topk_idx.dim() == 2 and topk_idx.is_contiguous());
         EP_HOST_ASSERT(x.size(0) == topk_idx.size(0) and x.size(0) <= num_max_dispatch_tokens_per_rank);
         EP_HOST_ASSERT(topk_idx.scalar_type() == c10::CppTypeToScalarType<topk_idx_t>::value);
+        if (topk_weights.has_value()) {
+            EP_HOST_ASSERT(topk_weights->dim() == 2 and topk_weights->is_cuda() and topk_weights->is_contiguous());
+            EP_HOST_ASSERT(topk_weights->size(0) == topk_idx.size(0) and topk_weights->size(1) == topk_idx.size(1));
+            EP_HOST_ASSERT(topk_weights->scalar_type() == torch::kFloat32);
+        }
         EP_HOST_ASSERT(num_experts % num_ranks == 0);
         EP_HOST_ASSERT(not(use_fp8 and use_nvfp4));
         EP_HOST_ASSERT(not use_ue8m0_for_sf or use_nvfp4);
@@ -1956,6 +1964,16 @@ public:
                                                                      : (use_fp8 ? torch::kFloat8_e4m3fn : torch::kBFloat16)));
         auto packed_recv_src_info =
             torch::empty({num_local_experts, num_ranks * num_max_dispatch_tokens_per_rank}, torch::dtype(torch::kInt32).device(torch::kCUDA));
+        auto packed_recv_topk_weights =
+            topk_weights.has_value()
+                ? std::optional<torch::Tensor>(torch::empty({num_local_experts, num_ranks * num_max_dispatch_tokens_per_rank},
+                                                           torch::dtype(torch::kFloat32).device(torch::kCUDA)))
+                : std::nullopt;
+        auto packed_recv_rank_info =
+            topk_weights.has_value()
+                ? std::optional<torch::Tensor>(torch::empty({num_local_experts, num_ranks * num_max_dispatch_tokens_per_rank},
+                                                           torch::dtype(torch::kInt32).device(torch::kCUDA)))
+                : std::nullopt;
         auto packed_recv_layout_range = torch::empty({num_local_experts, num_ranks}, torch::dtype(torch::kInt64).device(torch::kCUDA));
         auto packed_recv_count = torch::empty({num_local_experts}, torch::dtype(torch::kInt32).device(torch::kCUDA));
 
@@ -2004,6 +2022,8 @@ public:
                 packed_recv_src_info.data_ptr<int>(),
                 packed_recv_layout_range.data_ptr<int64_t>(),
                 packed_recv_count.data_ptr<int>(),
+                packed_recv_topk_weights.has_value() ? packed_recv_topk_weights->data_ptr<float>() : nullptr,
+                packed_recv_rank_info.has_value() ? packed_recv_rank_info->data_ptr<int>() : nullptr,
                 mask_buffer_ptr,
                 cumulative_local_expert_recv_stats.has_value() ? cumulative_local_expert_recv_stats->data_ptr<int>() : nullptr,
                 dispatch_wait_recv_cost_stats.has_value() ? dispatch_wait_recv_cost_stats->data_ptr<int64_t>() : nullptr,
@@ -2013,6 +2033,7 @@ public:
                 buffer.dispatch_rdma_send_buffer,
                 x.data_ptr(),
                 topk_idx.data_ptr<topk_idx_t>(),
+                topk_weights.has_value() ? topk_weights->data_ptr<float>() : nullptr,
                 next_clean_meta.first,
                 next_clean_meta.second,
                 num_tokens,
@@ -2050,7 +2071,15 @@ public:
             recv_hook = [=]() { launcher(LEGACY_LOW_LATENCY_RECV_PHASE); };
 
         // Return values
-        return {packed_recv_x, packed_recv_x_scales, packed_recv_count, packed_recv_src_info, packed_recv_layout_range, event, recv_hook};
+        return {packed_recv_x,
+                packed_recv_x_scales,
+                packed_recv_count,
+                packed_recv_src_info,
+                packed_recv_layout_range,
+                packed_recv_topk_weights,
+                packed_recv_rank_info,
+                event,
+                recv_hook};
     }
 
     std::tuple<torch::Tensor, std::optional<EventHandle>, std::optional<std::function<void()>>> low_latency_combine(

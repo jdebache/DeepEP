@@ -82,6 +82,8 @@ def test_main(num_tokens: int,
 
     all_topk_idx = torch.empty((num_ranks, num_tokens, num_topk), dtype=topk_idx.dtype, device='cuda')
     dist.all_gather_into_tensor(all_topk_idx, topk_idx, group=group)
+    all_topk_weights = torch.empty((num_ranks, num_tokens, num_topk), dtype=topk_weights.dtype, device='cuda')
+    dist.all_gather_into_tensor(all_topk_weights, topk_weights, group=group)
 
     # For failure simulation and shrink testing
     mask_status = torch.zeros((num_ranks, ), dtype=torch.int, device='cuda')
@@ -107,11 +109,14 @@ def test_main(num_tokens: int,
                         num_times += 1
                         for _ in range((num_times % 2) + 1):
                             cumulative_local_expert_recv_stats = torch.zeros((num_local_experts, ), dtype=torch.int, device='cuda')
-                            packed_recv_x, packed_recv_count, handle, event, hook = \
+                            dispatch_wait_recv_cost_stats = torch.zeros((num_ranks, ), dtype=torch.int64, device='cuda')
+                            packed_recv_x, packed_recv_count, packed_recv_topk_weights, packed_recv_rank_info, handle, event, hook = \
                                 buffer.low_latency_dispatch(current_x, topk_idx, num_tokens, num_experts,
                                                             use_fp8=dispatch_use_fp8, round_scale=round_scale, use_ue8m0=use_ue8m0,
                                                             use_nvfp4=dispatch_use_nvfp4, use_ue8m0_for_sf=use_ue8m0_for_sf,
+                                                            topk_weights=topk_weights,
                                                             cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats,
+                                                            dispatch_wait_recv_cost_stats=dispatch_wait_recv_cost_stats,
                                                             x_global_scale=x_global_scale,
                                                             async_finish=not return_recv_hook, return_recv_hook=return_recv_hook)
                             hook() if return_recv_hook else event.current_stream_wait()
@@ -129,6 +134,8 @@ def test_main(num_tokens: int,
                             expert_id = rank * num_local_experts + i
                             recv_x = simulated_gemm_x[i]
                             recv_count, recv_src_info, recv_layout_range = packed_recv_count[i], handle[0][i], handle[1][i]
+                            recv_topk_weights = packed_recv_topk_weights[i]
+                            recv_rank_info = packed_recv_rank_info[i]
 
                             # Check expert indices
                             int_mask = (2**32) - 1
@@ -143,12 +150,24 @@ def test_main(num_tokens: int,
 
                             if num_valid_tokens == 0:
                                 continue
+                            recv_src_info = recv_src_info[:num_valid_tokens]
+                            recv_topk_weights = recv_topk_weights[:num_valid_tokens]
+                            recv_rank_info = recv_rank_info[:num_valid_tokens]
+
+                            # Check source-rank metadata and the weight associated with this expert selection.
+                            assert not mask_status.index_select(0, recv_rank_info.to(torch.long)).any()
+                            selected_expert_mask = \
+                                all_topk_idx[recv_rank_info.to(torch.long), recv_src_info.to(torch.long)] == expert_id
+                            assert (selected_expert_mask.sum(dim=-1) == 1).all()
+                            expected_topk_weights = \
+                                all_topk_weights[recv_rank_info.to(torch.long), recv_src_info.to(torch.long)][selected_expert_mask]
+                            assert torch.equal(recv_topk_weights, expected_topk_weights)
+
                             # Check received data
                             if current_x is x:
                                 recv_x = recv_x[:num_valid_tokens]
                                 recv_x_amin = recv_x[:, :-128].amin(dim=-1)
                                 recv_x_amax = recv_x[:, :-128].amax(dim=-1)
-                                recv_src_info = recv_src_info[:num_valid_tokens]
                                 assert torch.equal(recv_x_amin, recv_x_amax), f'recv_x_amin: {recv_x_amin}, recv_x_amax: {recv_x_amax}'
                                 diff = calc_diff(recv_x[:, -1], recv_src_info.view(-1))
                                 if dispatch_use_nvfp4 or round_scale:
@@ -159,6 +178,7 @@ def test_main(num_tokens: int,
                                     if shrink_test and mask_status[j]:
                                         continue
                                     begin_idx, count = (recv_layout_range[j] >> 32).item(), (recv_layout_range[j] & int_mask).item()
+                                    assert (recv_rank_info[begin_idx:begin_idx + count] == j).all()
                                     if not round_scale and not dispatch_use_nvfp4:
                                         assert (recv_x_amin == j - rank_offset).sum().item() == (all_topk_idx[j] == expert_id).sum().item()
                                         assert (recv_x[begin_idx:begin_idx + count, :-128] - j + rank_offset).sum().item() == 0
@@ -224,8 +244,9 @@ def test_main(num_tokens: int,
 
     # noinspection PyShadowingNames
     def test_func_fp8(return_recv_hook: bool):
-        recv_x, recv_count, handle, event, hook = \
+        recv_x, recv_count, recv_topk_weights, recv_rank_info, handle, event, hook = \
             buffer.low_latency_dispatch(current_x, topk_idx, num_tokens, num_experts,
+                                        topk_weights=topk_weights,
                                         cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats,
                                         use_fp8=True, use_nvfp4=False,
                                         async_finish=False, return_recv_hook=return_recv_hook)
@@ -240,8 +261,9 @@ def test_main(num_tokens: int,
 
     # noinspection PyShadowingNames
     def test_func_nvfp4(return_recv_hook: bool):
-        recv_x, recv_count, handle, event, hook = \
+        recv_x, recv_count, recv_topk_weights, recv_rank_info, handle, event, hook = \
             buffer.low_latency_dispatch(current_x, topk_idx, num_tokens, num_experts,
+                                        topk_weights=topk_weights,
                                         cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats,
                                         use_fp8=False, use_nvfp4=True, x_global_scale=x_global_scale,
                                         async_finish=False, return_recv_hook=return_recv_hook)
@@ -325,8 +347,9 @@ def test_main(num_tokens: int,
                 group.barrier()
                 with torch.cuda.nvtx.range(f"fp8 dispatch with return_recv_hook:{return_recv_hook}"):
                     for _ in range(100):
-                        recv_x, recv_count, handle, event, hook = \
+                        recv_x, recv_count, recv_topk_weights, recv_rank_info, handle, event, hook = \
                             buffer.low_latency_dispatch(current_x, topk_idx, num_tokens, num_experts,
+                                                        topk_weights=topk_weights,
                                                         cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats,
                                                         use_fp8=True, use_nvfp4=False,
                                                         async_finish=False, return_recv_hook=return_recv_hook)
@@ -334,8 +357,9 @@ def test_main(num_tokens: int,
                 group.barrier()
                 with torch.cuda.nvtx.range(f"nvfp4 dispatch with return_recv_hook:{return_recv_hook}"):
                     for _ in range(100):
-                        recv_x, recv_count, handle, event, hook = \
+                        recv_x, recv_count, recv_topk_weights, recv_rank_info, handle, event, hook = \
                             buffer.low_latency_dispatch(current_x, topk_idx, num_tokens, num_experts,
+                                                        topk_weights=topk_weights,
                                                         cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats,
                                                         use_fp8=False, use_nvfp4=True, x_global_scale=x_global_scale,
                                                         async_finish=False, return_recv_hook=return_recv_hook)
