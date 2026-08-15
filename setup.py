@@ -154,16 +154,20 @@ def get_extension_hybrid_ep_cpp():
 
     # Add dependency for jit
     compile_args["nvcc"].append(f'-DSM_ARCH="{os.environ["TORCH_CUDA_ARCH_LIST"]}"')
-    # Copy the hybrid backend code to python package for JIT compilation
+    # Copy the Hybrid-EP backend code to the Python package for JIT compilation.
+    # Recreate the generated directory so switching between intra-node, NIXL,
+    # and DOCA builds cannot retain stale backend files from an earlier build.
+    generated_backend_dir = os.path.join(current_dir, "deep_ep/backend")
+    if os.path.isdir(generated_backend_dir):
+        shutil.rmtree(generated_backend_dir)
     shutil.copytree(
-        os.path.join(current_dir, "csrc/hybrid_ep/backend/"),
-        os.path.join(current_dir, "deep_ep/backend/"),
-        dirs_exist_ok=True
+        os.path.join(current_dir, "csrc/hybrid_ep/backend"),
+        generated_backend_dir
     )
     # Copy the utils.cuh
     shutil.copy(
         os.path.join(current_dir, "csrc/hybrid_ep/utils.cuh"),
-        os.path.join(current_dir, "deep_ep/backend/utils.cuh")
+        os.path.join(generated_backend_dir, "utils.cuh")
     )
     # Add inter-node dependency
     if enable_multinode:

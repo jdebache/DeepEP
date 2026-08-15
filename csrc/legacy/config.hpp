@@ -23,6 +23,10 @@ dtype_t align_down(dtype_t a, dtype_t b) {
 }
 
 struct Config {
+    // NVFP4 uses one packed block-scale word per 64 hidden values plus one
+    // per-token global scale. Hidden size 8192 therefore requires 129 slots.
+    static constexpr int kNumMaxNvlScales = 129;
+
     int num_sms;
     int num_max_nvl_chunked_send_tokens;
     int num_max_nvl_chunked_recv_tokens;
@@ -55,7 +59,6 @@ struct Config {
         // Below are some assumptions
         // TODO: add assertions
         constexpr int kNumMaxTopK = 128;
-        constexpr int kNumMaxScales = 128;
         EP_HOST_ASSERT(num_ranks < LEGACY_NUM_MAX_NVL_PEERS or num_ranks % LEGACY_NUM_MAX_NVL_PEERS == 0);
         EP_HOST_ASSERT(num_ranks <= LEGACY_NUM_MAX_NVL_PEERS or num_sms % 2 == 0);
         const auto num_rdma_ranks = std::max(num_ranks / LEGACY_NUM_MAX_NVL_PEERS, 1);
@@ -68,7 +71,7 @@ struct Config {
         num_bytes += num_channels * num_nvl_ranks * num_max_nvl_chunked_recv_tokens * internode::get_source_meta_bytes();
         num_bytes += num_channels * num_nvl_ranks * num_max_nvl_chunked_recv_tokens * kNumMaxTopK * sizeof(topk_idx_t);
         num_bytes += num_channels * num_nvl_ranks * num_max_nvl_chunked_recv_tokens * kNumMaxTopK * sizeof(float);
-        num_bytes += num_channels * num_nvl_ranks * num_max_nvl_chunked_recv_tokens * kNumMaxScales * sizeof(float);
+        num_bytes += num_channels * num_nvl_ranks * num_max_nvl_chunked_recv_tokens * kNumMaxNvlScales * sizeof(float);
         num_bytes = ((num_bytes + 127) / 128) * 128;
         return num_bytes;
     }

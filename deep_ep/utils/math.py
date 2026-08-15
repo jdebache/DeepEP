@@ -138,7 +138,7 @@ def dequantize_nvfp4_back_to_bfloat16(x_nvfp4: torch.Tensor,
                                dtype=torch.float32,
                                device=x_nvfp4.device)
     if use_ue8m0_for_nvfp4_sf:
-        x_scales = (x_scales.view(torch.int8).to(torch.int32) << 23).view(torch.float32)
+        x_scales = (x_scales.view(torch.uint8).to(torch.int32) << 23).view(torch.float32)
     else:
         x_scales = x_scales.view(torch.float8_e4m3fn).to(torch.float32)
     x_scales = x_scales * x_sf_scale.reciprocal()

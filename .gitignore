@@ -19,6 +19,8 @@ build/
 *.so
 deep_ep.egg-info/
 dist/
+# Generated from csrc/hybrid_ep/backend by setup.py for Hybrid-EP JIT packaging.
+deep_ep/backend/
 
 # Coredump
 coredump/

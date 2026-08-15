@@ -239,7 +239,7 @@ def low_latency_nvfp4_cast_back(x_nvfp4: torch.Tensor,
 def dequantize_nvfp4_back_to_bfloat16(x_nvfp4: torch.Tensor, x_scales: torch.Tensor, x_sf_scale: torch.Tensor, use_ue8m0_for_nvfp4_sf: bool = False):
     NVFP4_TABLE = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1.0, -1.5, -2, -3, -4, -6], dtype=torch.float32, device=x_nvfp4.device)   
     if use_ue8m0_for_nvfp4_sf:
-        x_scales = x_scales.view(dtype=torch.int8).to(torch.int) << 23
+        x_scales = x_scales.view(dtype=torch.uint8).to(torch.int) << 23
         x_scales = x_scales.view(dtype=torch.float)
     else:
         x_scales = x_scales.view(dtype=torch.float8_e4m3fn).to(torch.float32)
@@ -677,4 +677,3 @@ def count_rdma_send_from_routing_map(routing_map: torch.Tensor, local_node_id: i
     rdma_routing_map = routing_map.max(dim=-1).values 
 
     return rdma_routing_map.sum().item()
-

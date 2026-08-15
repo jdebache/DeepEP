@@ -662,6 +662,7 @@ public:
             recv_sf_scale_for_nvfp4 = torch::empty({num_recv_tokens, num_sf_scales_for_nvfp4}, sf_scale_for_nvfp4->options());
             recv_sf_scale_for_nvfp4_ptr = recv_sf_scale_for_nvfp4->data_ptr<float>();
         }
+        EP_HOST_ASSERT(num_scales + num_sf_scales_for_nvfp4 <= Config::kNumMaxNvlScales);
 
         // Dispatch
         EP_HOST_ASSERT(

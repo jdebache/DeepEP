@@ -77,8 +77,12 @@ def init_jit():
     # noinspection PyUnresolvedReferences
     import deep_ep._C as _C
     library_root_path = os.path.dirname(os.path.abspath(__file__))
+    cuda_home = find_cuda_home()
+    # Hybrid-EP's runtime compiler reads CUDA_HOME directly. Keep it aligned
+    # with the CUDA installation discovered for the main DeepEP JIT runtime.
+    os.environ['CUDA_HOME'] = cuda_home
     _C.init_jit(library_root_path,  # Library root directory path
-                find_cuda_home(),   # CUDA home
+                cuda_home,          # CUDA home
                 find_nccl_root())   # NCCL root
 
 # Run initialization
